@@ -6,6 +6,10 @@
 //! - [`gzip`]: gzip files (RFC 1952), as `.gz` files and HTTP `Content-Encoding: gzip` use.
 //! - [`checksum`]: CRC-32 and Adler-32.
 //!
+//! Compression takes a [`Level`] on the 0 to 9 scale git's config uses, or the default.
+//! Decompression takes a size limit, and refuses damaged data with an [`Error`] that says what
+//! kind of damage it is.
+//!
 //! ```
 //! use black_zlib::{Level, gzip};
 //!

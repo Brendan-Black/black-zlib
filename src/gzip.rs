@@ -140,7 +140,7 @@ mod tests {
 		assert_eq!(decompress(&gz, 100).unwrap(), b"hello world");
 		// The limit counts every member together.
 		assert_eq!(decompress(&gz, 8), Err(Error::TooLarge { limit: 8 }));
-		// Something that isn't another member is ignored, as zlib ignores what follows.
+		// Something that isn't another member is ignored.
 		gz.extend([0, 0, 0]);
 		assert_eq!(decompress(&gz, 100).unwrap(), b"hello world");
 	}
