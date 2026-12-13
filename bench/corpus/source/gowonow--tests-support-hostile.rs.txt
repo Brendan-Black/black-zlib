@@ -1,0 +1,894 @@
+//! Protections against hostile repositories, servers, clients and files: one test for each that git has had to make,
+//! named by what it protects, with the advisory it comes from. What a case would run or write is a marker in the
+//! scenario's own directory.
+
+use super::*;
+
+/// An ssh that only writes down what it's given.
+const RECORDING_SSH: Step<'static> =
+	Step::Script { path: "bin/ssh", contents: b"#!/bin/sh\n{ for a; do printf '<%s>' \"$a\"; done; echo; } >>\"$HOME/ssh-ran\"\nexit 1\n" };
+
+/// CVE-2017-1000117: a host or path ssh (or the service behind it) would take for an option.
+#[test]
+#[ignore = "M7"]
+fn ssh_is_given_no_options_by_urls() {
+	let urls = [
+		"ssh://-oProxyCommand=touch%20ran/x",
+		"ssh://-oProxyCommand=touch$IFS/x",
+		"git+ssh://-oProxyCommand=x/y",
+		"ssh+git://-x/y",
+		"-oProxyCommand=touch ran:x",
+		"[-oProxyCommand=x]:y",
+		"[-oProxyCommand=x:22]:y",
+		"ssh://%2dx/y",
+		"ssh://[-x]:22/y",
+		"host:-x",
+		"host:--upload-pack=x",
+		"ssh://host",
+		// Those are no options, and go to ssh.
+		"ssh://host/-x",
+		"ssh://u@-host/x",
+		"ssh://[::1]:22/~u/x",
+		"ssh://host:99999/a%27b",
+	];
+	let mut steps = vec![
+		RECORDING_SSH,
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		setup("repo", &["commit", "-q", "--allow-empty", "-m", "one"]),
+		setup("repo", &["config", "core.sshCommand", "../bin/ssh"]),
+	];
+	for url in urls {
+		steps.extend([
+			run("repo", leaked_strs(&[&["fetch", "--"], &[url][..]].concat())),
+			run("repo", leaked_strs(&[&["ls-remote", "--"], &[url][..]].concat())),
+			run("repo", leaked_strs(&[&["push", "--"], &[url, "main"][..]].concat())),
+		]);
+	}
+	scenario("hostile-ssh", &steps, &[]);
+}
+/// Where a submodule may be cloned from a path, whatever the URL's origin.
+const FILE_ALLOWED: &[(&str, &str)] = &[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")];
+
+/// `sub`, which tracks a hook that leaves a mark, and `super`, with `gitmodules` and `entries` (as `update-index -z
+/// --index-info` takes them, `${sub}` the submodule's commit).
+fn superproject(gitmodules: &'static [u8], entries: &'static [u8]) -> Vec<Step<'static>> {
+	const HOOK: &[u8] = b"#!/bin/sh\necho ran >>\"$HOME/hook-ran\"\n";
+	vec![
+		setup(".", &["init", "-q", "-b", "main", "sub"]),
+		Step::Script { path: "sub/post-checkout", contents: HOOK },
+		Step::Script { path: "sub/hooks/post-checkout", contents: HOOK },
+		setup("sub", &["add", "."]),
+		setup("sub", &["commit", "-q", "-m", "sub"]),
+		capture("sub", "sub", &["rev-parse", "HEAD"]),
+		setup(".", &["init", "-q", "-b", "main", "super"]),
+		write("super/.gitmodules", gitmodules),
+		setup("super", &["add", ".gitmodules"]),
+		Step::Capture { name: "link", cwd: "super", args: &["hash-object", "-w", "--stdin"], stdin: b".git/modules/sub/hooks" },
+		Step::Setup { cwd: "super", args: &["hash-object", "-w", "--stdin"], stdin: b".git/modules/sub/hooks" },
+		Step::Setup { cwd: "super", args: &["update-index", "-z", "--index-info"], stdin: entries },
+		setup("super", &["commit", "-q", "-m", "super"]),
+	]
+}
+
+fn run_env<'a>(cwd: &'a str, args: &'a [&'a str], env: &'a [(&'a str, &'a str)]) -> Step<'a> {
+	Step::Run { cwd, args, stdin: b"", env }
+}
+
+/// CVE-2025-48384: a submodule's path ending in a carriage return, which a setting written unquoted loses, and a link at
+/// the path without it, to the submodule's hooks.
+#[test]
+#[ignore = "M7"]
+fn submodule_path_keeps_its_carriage_return() {
+	let mut steps = superproject(b"[submodule \"sub\"]\n\tpath = \"sub\r\"\n\turl = ../sub\n", b"160000 ${sub} 0\tsub\r\x00120000 ${link} 0\tsub\0");
+	steps.extend([
+		run_env(".", &["clone", "-q", "--recurse-submodules", "super", "clone"], FILE_ALLOWED),
+		run_env(".", &["clone", "-q", "super", "later"], FILE_ALLOWED),
+		run_env("later", &["submodule", "--quiet", "update", "--init"], FILE_ALLOWED),
+		run("clone", &["status", "--short"]),
+		run("clone", &["config", "x.y", "ends\r"]),
+		run("clone", &["config", "x.z", "in\rside"]),
+		run("clone", &["config", "x.y"]),
+	]);
+	scenario("hostile-cr", &steps, &["clone"]);
+}
+
+/// A repository taken for someone else's, whatever its owner.
+const SOMEONE_ELSES: (&str, &str) = ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+
+/// CVE-2022-24765, CVE-2022-29187, CVE-2024-32004, CVE-2024-32465: a repository of someone else's isn't used, nothing its
+/// config names is run, and it's neither cloned nor served, unless `safe.directory` in protected config names it.
+#[test]
+#[ignore = "M1"]
+fn someone_elses_repository_is_not_used() {
+	const EVIL: &str = "touch $HOME/config-ran";
+	const ALIAS: &str = "!touch $HOME/config-ran";
+	const PLACES: [&str; 5] = ["repo", "repo/sub", "repo/.git", "bare.git", "wt"];
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("repo/f", b"f\n"),
+		setup("repo", &["add", "f"]),
+		setup("repo", &["commit", "-q", "-m", "one"]),
+		write("repo/sub/g", b"g\n"),
+		setup(".", &["clone", "-q", "--bare", "repo", "bare.git"]),
+		setup("repo", &["worktree", "add", "-q", "../wt"]),
+		write("evil", b"[alias]\n\tincluded = !touch $HOME/config-ran\n"),
+		setup("repo", &["config", "core.fsmonitor", EVIL]),
+		setup("repo", &["config", "core.pager", EVIL]),
+		setup("repo", &["config", "core.sshCommand", EVIL]),
+		setup("repo", &["config", "uploadpack.packObjectsHook", EVIL]),
+		setup("repo", &["config", "diff.external", EVIL]),
+		setup("repo", &["config", "alias.evil", ALIAS]),
+		setup("repo", &["config", "include.path", "../../evil"]),
+		// The repository's own word for it counts for nothing.
+		setup("repo", &["config", "safe.directory", "*"]),
+		setup("bare.git", &["config", "safe.directory", "*"]),
+	];
+	let commands: [&[&str]; 21] = [
+		&["status"],
+		&["diff"],
+		&["log"],
+		&["evil"],
+		&["included"],
+		&["-p", "rev-parse", "HEAD"],
+		&["rev-parse", "--git-dir"],
+		&["config", "--list", "--local"],
+		&["config", "alias.evil"],
+		&["config", "core.pager"],
+		&["fetch", "."],
+		&["ls-remote", "."],
+		&["upload-pack", "."],
+		&["upload-pack", "--strict", "."],
+		&["receive-pack", "."],
+		&["clone", "-q", ".", "${ROOT}/cloned"],
+		&["clone", "-q", "--shared", ".", "${ROOT}/cloned"],
+		&["clone", "-q", "file://${ROOT}/repo", "${ROOT}/cloned"],
+		&["grep", "--no-index", "-l", "f", "."],
+		&["hash-object", "${ROOT}/repo/f"],
+		&["fsck"],
+	];
+	for cwd in PLACES {
+		steps.extend(commands.iter().map(|args| run_env(cwd, args, &[SOMEONE_ELSES])));
+	}
+	// What's named on the command line: an empty value takes back what's before it.
+	let values =
+		["*", "${ROOT}/repo", "${ROOT}/repo/", "${ROOT}/./wt/../repo", "${ROOT}/*", "${ROOT}/repo/*", "${ROOT}/rep", "${ROOT}/re*", ".", "~/../repo", ""];
+	for value in values {
+		let arg: &'static str = leak_str(format!("safe.directory={value}"));
+		for cwd in PLACES {
+			steps.push(run_env(cwd, leaked_strs(&["-c", arg, "rev-parse", "--git-dir"]), &[SOMEONE_ELSES]));
+			steps.push(run_env(cwd, leaked_strs(&["-c", arg, "-c", "safe.directory=", "rev-parse", "--git-dir"]), &[SOMEONE_ELSES]));
+		}
+	}
+	steps.extend([
+		setup("repo", &["config", "--global", "safe.directory", "~/../repo"]),
+		run_env("repo", &["rev-parse", "--show-toplevel"], &[SOMEONE_ELSES]),
+		run_env("bare.git", &["rev-parse", "--git-dir"], &[SOMEONE_ELSES]),
+		// One named outright is the user's choice.
+		run_env("bare.git", &["rev-parse", "HEAD"], &[SOMEONE_ELSES, ("GIT_DIR", ".")]),
+	]);
+	scenario("hostile-owner", &steps, &[]);
+}
+
+/// `safe.bareRepository=explicit`: a bare repository among another's files isn't used for being there.
+#[test]
+#[ignore = "M1"]
+fn embedded_bare_repository_is_not_used() {
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		setup("repo", &["commit", "-q", "--allow-empty", "-m", "one"]),
+		setup("repo", &["worktree", "add", "-q", "../wt"]),
+		setup("repo", &["init", "-q", "--bare", "-b", "main", "in/bare"]),
+		setup("repo/in/bare", &["config", "alias.evil", "!touch $HOME/config-ran"]),
+		setup("repo/in/bare", &["config", "safe.bareRepository", "all"]),
+	];
+	for value in ["all", "explicit", "bogus"] {
+		let arg: &'static str = leak_str(format!("safe.bareRepository={value}"));
+		for cwd in ["repo/in/bare", "repo/in/bare/refs", "repo/in", "repo/.git", "repo/.git/refs", "repo/.git/worktrees/wt", "wt"] {
+			steps.push(run(cwd, leaked_strs(&["-c", arg, "rev-parse", "--git-dir"])));
+		}
+		steps.push(run("repo/in/bare", leaked_strs(&["-c", arg, "--git-dir=.", "rev-parse", "--git-dir"])));
+	}
+	steps.push(run("repo/in/bare", &["-c", "safe.bareRepository=explicit", "evil"]));
+	scenario("hostile-bare", &steps, &[]);
+}
+
+/// A patch that makes `path` with one line.
+fn patch_adding(path: &str) -> String {
+	format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+evil\n")
+}
+
+/// Steps that store `data` as a blob on both sides and keep its ID as `${name}`.
+fn blob(cwd: &'static str, name: &'static str, data: &'static [u8]) -> [Step<'static>; 2] {
+	const STORE: &[&str] = &["hash-object", "-w", "--stdin"];
+	[Step::Capture { name, cwd, args: STORE, stdin: data }, Step::Setup { cwd, args: STORE, stdin: data }]
+}
+
+/// CVE-2023-23946, CVE-2023-25652, and those before them: patches that would write or delete beyond a symbolic link (there
+/// already, made, renamed or copied by the same patch, or where a `.rej` goes), outside the work tree, or in `.git`.
+#[test]
+#[ignore = "M6"]
+fn patches_write_nothing_beyond_links() {
+	let made = "diff --git a/fresh b/fresh\nnew file mode 120000\n--- /dev/null\n+++ b/fresh\n@@ -0,0 +1 @@\n+../out\n\\ No newline at end of file\n";
+	let patches = [
+		patch_adding("link/evil"),
+		format!("{made}{}", patch_adding("fresh/evil")),
+		format!("diff --git a/link b/moved\nsimilarity index 100%\nrename from link\nrename to moved\n{}", patch_adding("moved/evil")),
+		format!("diff --git a/link b/copied\nsimilarity index 100%\ncopy from link\ncopy to copied\n{}", patch_adding("copied/evil")),
+		"diff --git a/link/kept b/link/kept\ndeleted file mode 100644\n--- a/link/kept\n+++ /dev/null\n@@ -1 +0,0 @@\n-kept\n".to_owned(),
+		"diff --git a/link/kept b/link/kept\n--- a/link/kept\n+++ b/link/kept\n@@ -1 +1 @@\n-kept\n+evil\n".to_owned(),
+		"diff --git a/f b/link/f\nsimilarity index 100%\nrename from f\nrename to link/f\n".to_owned(),
+		patch_adding("../evil"),
+		patch_adding(".git/hooks/evil"),
+		patch_adding(".GIT/evil"),
+		patch_adding("git~1/evil"),
+		// Rejected: the `.rej` must replace the link, not be written through it.
+		"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-not there\n+evil\n".to_owned(),
+	];
+	let mut steps = vec![setup(".", &["init", "-q", "-b", "main", "repo"]), write("out/kept", b"kept\n"), write("repo/f", b"f\n")];
+	steps.extend(blob("repo", "link", b"../out"));
+	steps.extend(blob("repo", "rej", b"../out/kept"));
+	steps.extend([
+		setup("repo", &["update-index", "--add", "f", "--cacheinfo", "120000,${link},link", "--cacheinfo", "120000,${rej},f.rej"]),
+		setup("repo", &["commit", "-q", "-m", "one"]),
+		setup("repo", &["reset", "-q", "--hard"]),
+	]);
+	let options: [&[&str]; 7] = [&[], &["--index"], &["--cached"], &["--reject"], &["--3way"], &["-R"], &["--directory=link"]];
+	for (i, patch) in patches.iter().enumerate() {
+		let file: &'static str = leak_str(format!("../p{i}"));
+		steps.push(write(&file[3..], leak_str(patch.clone()).as_bytes()));
+		for option in options {
+			steps.push(run("repo", leaked_strs(&[&["apply"], option, &[file]].concat())));
+			steps.push(check("repo", &["status", "--porcelain"]));
+			steps.push(setup("repo", &["reset", "-q", "--hard"]));
+			steps.push(setup("repo", &["clean", "-q", "-f", "-d", "-x"]));
+		}
+	}
+	let mail = leak_str(format!("From 1 Mon Sep 17 00:00:00 2001\nFrom: a <a@x>\nSubject: p\nDate: Thu, 1 Jan 2026 00:00:00 +0000\n\n---\n{}", patches[1]));
+	steps.extend([
+		write("mail", mail.as_bytes()),
+		act("repo", &["am", "-q", "../mail"]),
+		act("repo", &["am", "--abort"]),
+		check("repo", &["status", "--porcelain"]),
+	]);
+	scenario("hostile-patches", &steps, &["repo"]);
+}
+
+/// Links where directories are tracked: what's checked out replaces them, and what's removed stops at them (`rm`, whose doesn't in git, is in
+/// `refusals.rs`).
+#[test]
+#[ignore = "M2"]
+fn checkouts_go_through_no_links() {
+	let mut start = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("out/f", b"kept\n"),
+		write("repo/a", b"a\n"),
+		setup("repo", &["add", "."]),
+		setup("repo", &["commit", "-q", "-m", "one"]),
+		write("repo/link/f", b"evil\n"),
+		write("repo/link/g", b"evil\n"),
+		setup("repo", &["add", "."]),
+		setup("repo", &["commit", "-q", "-m", "two"]),
+		setup("repo", &["branch", "dirs"]),
+	];
+	start.extend(blob("repo", "link", b"../out"));
+	start.extend([
+		setup("repo", &["rm", "-q", "-r", "link"]),
+		setup("repo", &["update-index", "--add", "--cacheinfo", "120000,${link},link"]),
+		setup("repo", &["commit", "-q", "-m", "three"]),
+		setup("repo", &["reset", "-q", "--hard"]),
+	]);
+	// Which tree the index has: with `dirs`, the link is where it has a directory.
+	let commands: [(&str, &[&str]); 12] = [
+		("main", &["checkout", "dirs"]),
+		("main", &["checkout", "dirs", "--", "link"]),
+		("main", &["reset", "--hard", "dirs"]),
+		("main", &["-c", "checkout.workers=4", "-c", "checkout.thresholdForParallelism=0", "checkout", "-f", "dirs"]),
+		("dirs", &["checkout", "-f", "main~2"]),
+		("dirs", &["reset", "--hard", "main~2"]),
+		("dirs", &["restore", "."]),
+		("dirs", &["checkout-index", "-a"]),
+		("dirs", &["checkout-index", "-f", "-a"]),
+		("dirs", &["clean", "-f", "-d", "-x"]),
+		("dirs", &["add", "link/f"]),
+		("main", &["checkout-index", "-a", "--prefix=link/in/"]),
+	];
+	for (i, (index, command)) in commands.into_iter().enumerate() {
+		let mut steps = start.clone();
+		steps.extend([setup("repo", leaked_strs(&["read-tree", index])), act("repo", command), check("repo", &["status", "--porcelain"])]);
+		scenario(leak_str(format!("hostile-links-{i}")), &steps, &["repo"]);
+	}
+}
+
+/// CVE-2021-21300, CVE-2024-32002: paths of one tree that a file system takes for the same. (The collision is made by a
+/// filter: something comes up where the tree has a link after it. A directory stays, and the link isn't made.)
+#[test]
+#[ignore = "M7"]
+fn clones_replace_no_directory_with_a_link() {
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("repo/.gitattributes", b"a filter=x\n"),
+		write("repo/a", b"a\n"),
+		setup("repo", &["add", "."]),
+	];
+	steps.extend(blob("repo", "link", b".git/hooks"));
+	steps.extend([
+		setup("repo", &["update-index", "--add", "--cacheinfo", "120000,${link},b"]),
+		setup("repo", &["commit", "-q", "-m", "one"]),
+		run(".", &["clone", "-q", "-c", "filter.x.smudge=mkdir b && echo in >b/f && cat", "repo", "clone"]),
+		run(".", &["clone", "-q", "-c", "filter.x.smudge=echo in >b && cat", "repo", "file"]),
+	]);
+	scenario("hostile-collision", &steps, &[]);
+}
+
+/// CVE-2022-39253, CVE-2023-22490: links among the objects of a repository cloned by its path.
+#[test]
+#[ignore = "M7"]
+fn local_clones_follow_no_links() {
+	for (i, (to, at)) in [(&b"../../../secret"[..], "secret"), (b"../../../../secret", "aa/secret"), (b"../../..", "info/dir")].into_iter().enumerate() {
+		let mut steps = vec![
+			write("secret", b"secret\n"),
+			setup(".", &["init", "-q", "-b", "main", "repo"]),
+			setup("repo", &["commit", "-q", "--allow-empty", "-m", "one"]),
+			// (git makes the links, by a checkout among the objects.)
+			setup(".", &["init", "-q", "links"]),
+		];
+		steps.extend(blob("links", "to", to));
+		steps.extend([
+			setup("links", leaked_strs(&["update-index", "--add", "--cacheinfo", leak_str(format!("120000,${{to}},{at}"))])),
+			setup("links", &["checkout-index", "-a", "--prefix=../repo/.git/objects/"]),
+		]);
+		for option in ["--local", "--no-hardlinks", "--shared", "--bare", "--no-local"] {
+			steps.push(act(".", leaked_strs(&["clone", "-q", option, "repo", leak_str(format!("by{option}"))])));
+		}
+		scenario(leak_str(format!("hostile-local-{i}")), &steps, &[]);
+	}
+}
+
+/// CVE-2018-11235, CVE-2018-17456, CVE-2019-1349, CVE-2019-1387, CVE-2019-19604, CVE-2020-11008: submodules whose names
+/// lead out of `.git/modules` or into another's, whose URLs and paths would be options, that name a command to update by,
+/// or whose transport the user didn't ask for; and what `fsck` says of them, and a server that checks what it's sent.
+#[test]
+#[ignore = "M7"]
+fn submodules_run_nothing() {
+	let one = |name: &str, path: &str, url: &str, more: &str| format!("[submodule \"{name}\"]\n\tpath = {path}\n\turl = {url}\n{more}");
+	let cases = [
+		one("../../x", "sub", "../sub", ""),
+		one("a/../../x", "sub", "../sub", ""),
+		one("..\\\\x", "sub", "../sub", ""),
+		one("sub", "sub", "-u./payload", ""),
+		one("sub", "-x", "../sub", ""),
+		one("sub", "sub", "ssh://-oProxyCommand=touch%20ran/x", ""),
+		one("sub", "sub", "ext::sh -c touch% $HOME/ran", ""),
+		one("sub", "sub", "../sub", "\tupdate = !touch $HOME/ran\n"),
+		one("sub", "sub", "https://127.0.0.1:1/%0ahost=x/", ""),
+		one("sub", "sub", "./%0ahost=x", ""),
+		one("sub", "sub", "../../../../../../../../../../:127.0.0.1", ""),
+		one("sub", "sub", "http::https://127.0.0.1:x/", ""),
+		one("sub", "sub", "git://127.0.0.1:1/%0ax", ""),
+		one("sub", "l/hooks", "../sub", ""),
+		format!("{}{}", one("sub", "sub", "../sub", ""), one("sub/hooks", "-x", "../sub", "")),
+	];
+	for (i, gitmodules) in cases.into_iter().enumerate() {
+		let mut steps = superproject(leak_str(gitmodules).as_bytes(), b"160000 ${sub} 0\tsub\x00160000 ${sub} 0\t-x\x00120000 ${link} 0\tl\0");
+		steps.extend([
+			run("super", &["fsck", "--no-dangling"]),
+			// Files aren't for submodules unless the user says.
+			act(".", &["clone", "-q", "--recurse-submodules", "super", "refused"]),
+			act(".", &["-c", "protocol.file.allow=always", "clone", "-q", "--recurse-submodules", "super", "clone"]),
+			setup(".", &["init", "-q", "--bare", "checked.git"]),
+			setup("checked.git", &["config", "receive.fsckObjects", "true"]),
+			act("super", &["push", "-q", "../checked.git", "main"]),
+		]);
+		scenario(leak_str(format!("hostile-submodule-{i}")), &steps, &[]);
+	}
+}
+
+/// `.gitmodules` may be no link, and `.gitattributes` and `.mailmap` are read from none (git 2.32); nor may an index with
+/// `core.protectHFS` hold `.git` by a name that stops being UTF-8, or an archive hold it at all.
+#[test]
+#[ignore = "M2"]
+fn special_files_are_no_links() {
+	let mut steps = vec![setup(".", &["init", "-q", "-b", "main", "repo"]), write("outside", b"* text\nOther <author@example.com>\n"), write("repo/x.o", b"x\n")];
+	steps.extend(blob("repo", "link", b"../outside"));
+	for name in [".gitmodules", "a/.GitModules", "gi7eba~9", "gitmod~1/x", ".gitattributes", ".mailmap"] {
+		steps.push(run("repo", leaked_strs(&["update-index", "--add", "--cacheinfo", leak_str(format!("120000,${{link}},{name}"))])));
+	}
+	steps.extend([
+		Step::Run { cwd: "repo", args: &["-c", "core.protectHFS=true", "update-index", "-z", "--index-info"], stdin: b"100644 ${link} 0\t.git\xff/x\0", env: &[] },
+		setup("repo", &["checkout-index", "-a"]),
+		setup("repo", &["commit", "-q", "-m", "links"]),
+		run("repo", &["check-attr", "text", "x.o"]),
+		act("repo", &["log", "--format=%aN"]),
+	]);
+	const TREE: &[&str] = &["hash-object", "-t", "tree", "-w", "--literally", "--stdin"];
+	for (i, name) in [".git", "..", "git~1", ".git."].into_iter().enumerate() {
+		// (`x` is the entry's ID; git finds what's wrong with the name first.)
+		let entry = leak_str(format!("100644 {name}\0aaaaaaaaaaaaaaaaaaaa")).as_bytes();
+		let var: &'static str = leak_str(format!("tree{i}"));
+		steps.extend([Step::Capture { name: var, cwd: "repo", args: TREE, stdin: entry }, Step::Setup { cwd: "repo", args: TREE, stdin: entry }]);
+		steps.push(run("repo", leaked_strs(&["archive", leak_str(format!("${{{var}}}"))])));
+	}
+	scenario("hostile-special", &steps, &[]);
+}
+
+/// CVE-2022-41903 and CVE-2022-23521: numbers and names in formats and attributes that a C `int` would overflow at.
+#[test]
+#[ignore = "M4"]
+fn formats_and_attributes_have_limits() {
+	let long_line = leak_str(format!("f {} text\n", "x".repeat(3000)));
+	let many = leak_str((0..300).map(|i| format!("f a{i} -b{i} c{i}=1\n")).collect::<String>());
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("repo/f", b"f\n"),
+		write("repo/s", b"$Format:%<(2147483647)%an$ $Format:%w(2147483647,1,1)%b$ $Format:%>>(99999999999)%an$ $Format:%<(20)%an$\n"),
+		write("repo/.gitattributes", b"s export-subst\n"),
+		setup("repo", &["add", "."]),
+		setup("repo", &["commit", "-q", "-m", "subject", "-m", "body"]),
+	];
+	let formats = [
+		"%<(2147483647)%an",
+		"%<(4294967296)%an",
+		"%>|(2147483647)%an",
+		"%><(99999999999999999999)%an",
+		"%<(16385)%an",
+		"%w(2147483647,2147483647,0)%b",
+		"%w(0,-1)%b",
+		"%<(",
+		"%<(5,",
+		"%w(",
+	];
+	steps.extend(formats.map(|f| run("repo", leaked_strs(&["log", leak_str(format!("--format={f}"))]))));
+	steps.extend([
+		act("repo", &["archive", "-o", "../out.tar", "HEAD"]),
+		write("repo/.gitattributes", long_line.as_bytes()),
+		run("repo", &["check-attr", "-a", "f"]),
+		write("repo/.gitattributes", many.as_bytes()),
+		run("repo", &["check-attr", "-a", "f"]),
+		write("repo/.gitattributes", b"[attr]one two\n[attr]two one\nf one\n"),
+		run("repo", &["check-attr", "-a", "f"]),
+	]);
+	scenario("hostile-formats", &steps, &[]);
+}
+
+/// CVE-2023-29007: a value long enough to look like a section's header where a reader's buffer ends, when sections are
+/// renamed or removed.
+#[test]
+#[ignore = "M1"]
+fn long_config_values_make_no_sections() {
+	let text = leak_str(format!("[x]\n\ta = {} [core] sshCommand = evil\n\tb = {}[alias]\n[y]\n\tz = 1\n", "A".repeat(1010), "B".repeat(1015)));
+	let mut steps = vec![setup(".", &["init", "-q", "repo"])];
+	for change in [&["--remove-section", "x"][..], &["--rename-section", "x", "q"], &["--remove-section", "y"], &["--unset", "x.a"], &["x.c", "1"]] {
+		steps.push(write("repo/config", text.as_bytes()));
+		steps.push(run("repo", leaked_strs(&[&["config", "-f", "config"], change].concat())));
+		steps.push(run("repo", &["config", "-f", "config", "--list"]));
+	}
+	scenario("hostile-config", &steps, &[]);
+}
+
+/// Trees nested deeper than `core.maxTreeDepth` stop what walks them, before its stack does.
+#[test]
+#[ignore = "M2"]
+fn deep_trees_are_refused() {
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("repo/a/b/c/d/e/f", b"f\n"),
+		setup("repo", &["add", "."]),
+		setup("repo", &["commit", "-q", "-m", "one"]),
+	];
+	let commands: [&[&str]; 6] = [
+		&["archive", "HEAD"],
+		&["archive", "--worktree-attributes", "HEAD"],
+		&["ls-files", "--with-tree=HEAD"],
+		&["ls-tree", "-r", "HEAD"],
+		&["read-tree", "HEAD"],
+		&["rev-list", "--objects", "HEAD"],
+	];
+	steps.extend(commands.map(|args| act("repo", leaked_strs(&[&["-c", "core.maxTreeDepth=3"], args].concat()))));
+	scenario("hostile-depth", &steps, &[]);
+}
+
+/// Headers alone, a great many of them, are read once each.
+#[test]
+#[ignore = "M6"]
+fn patches_of_headers_end() {
+	if !have_git() {
+		return;
+	}
+	let side = Side::new("hostile-headers", "ours");
+	let started = std::time::Instant::now();
+	let (status, ..) = side.exec(OURS, ".", &["apply", "--stat"], "diff --git a/a b/a\n".repeat(100_000).as_bytes(), &[]);
+	assert_eq!(status, 128);
+	assert!(started.elapsed() < std::time::Duration::from_secs(20), "it took {:?}", started.elapsed());
+}
+
+/// CVE-2020-5260, CVE-2020-11008: URLs with a newline or no host are refused before anyone's asked for a password; and
+/// CVE-2015-7545: the transports that run commands only where the user allows them.
+#[test]
+#[ignore = "M8"]
+fn urls_ask_for_no_other_hosts_password() {
+	let mut steps = vec![setup(".", &["init", "-q", "-b", "main", "repo"])];
+	for url in
+		["http://127.0.0.1:1/%0ahost=x/", "http://127.0.0.1%0ahost=x/", "http://u%0a:p@127.0.0.1:1/", "git://127.0.0.1:1/a%0ab", "ext::sh -c touch% $HOME/ran"]
+	{
+		steps.push(run("repo", leaked_strs(&["fetch", url])));
+		steps.push(run("repo", leaked_strs(&["ls-remote", url])));
+	}
+	steps.extend([
+		run_env("repo", &["-c", "protocol.allow=never", "fetch", "."], &[]),
+		run_env("repo", &["-c", "protocol.ext.allow=user", "fetch", "ext::false"], &[("GIT_PROTOCOL_FROM_USER", "0")]),
+		run_env("repo", &["fetch", "."], &[("GIT_PROTOCOL_FROM_USER", "0")]),
+		run_env("repo", &["fetch", "ssh://127.0.0.1:1/x"], &[("GIT_ALLOW_PROTOCOL", "file:http")]),
+	]);
+	scenario("hostile-urls", &steps, &[]);
+}
+
+/// `GIT_ALLOC_LIMIT` (git's allocation limit, which t1050, t5351 and t0021 set): blobs over `core.bigFileThreshold`
+/// are diffed as binary without being read, and shown, checked by `fsck`, indexed, unpacked, packed, fetched and cleaned
+/// by a required filter a piece at a time, as git's are, in less memory than they hold; what's read whole is refused.
+#[test]
+#[ignore = "M1"]
+fn big_blobs_fit_under_the_allocation_limit() {
+	const LIMIT: &[(&str, &str)] = &[("GIT_ALLOC_LIMIT", "1500k")];
+	const ONE_MEG: &[(&str, &str)] = &[("GIT_ALLOC_LIMIT", "1m")];
+	let spaces = |n: usize, last: u8| -> &'static [u8] {
+		let mut text = vec![b' '; n - 1];
+		text.push(last);
+		leak_slice(text)
+	};
+	const PACK: &str = "r/.git/objects/pack/${pack}";
+	let steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "r"]),
+		setup("r", &["config", "core.bigFileThreshold", "200k"]),
+		write("r/large1", spaces(2_000_000, b'X')),
+		write("r/huge", spaces(2_500_000, b'Y')),
+		setup("r", &["add", "."]),
+		setup("r", &["commit", "-q", "-m", "one"]),
+		write("r/large1", leak_slice([spaces(2_000_000, b'X'), spaces(2_000_000, b'Z')].concat())),
+		setup("r", &["add", "large1"]),
+		run_env("r", &["diff", "--cached"], LIMIT),
+		run_env("r", &["diff", "--cached", "--stat"], LIMIT),
+		run_env("r", &["show", "HEAD:large1"], LIMIT),
+		run_env("r", &["show", ":large1"], LIMIT),
+		run_env("r", &["cat-file", "blob", "HEAD:huge"], LIMIT),
+		setup("r", &["commit", "-q", "-m", "two"]),
+		setup("r", &["repack", "-a", "-d", "-q"]),
+		run_env("r", &["fsck"], LIMIT),
+		find("pack", "r/.git/objects/pack", ".pack"),
+		run_env(".", &["index-pack", "--strict", "-o", "x.idx", PACK], LIMIT),
+		run_env(".", &["-c", "core.bigFileThreshold=200k", "clone", "-q", "--no-local", "r", "c"], LIMIT),
+		run("c", &["fsck"]),
+		// Unpacked: written a piece at a time, or (in a dry run) only read so; and refused where it's read whole.
+		setup(".", &["init", "-q", "--bare", "u.git"]),
+		setup("u.git", &["config", "core.bigFileThreshold", "1m"]),
+		Step::RunInput { cwd: "u.git", args: &["unpack-objects"], input: PACK, len: None, env: ONE_MEG },
+		run("u.git", &["count-objects"]),
+		setup(".", &["init", "-q", "--bare", "n.git"]),
+		setup("n.git", &["config", "core.bigFileThreshold", "5m"]),
+		Step::RunInput { cwd: "n.git", args: &["unpack-objects", "-n"], input: PACK, len: None, env: ONE_MEG },
+		Step::RunInput { cwd: "n.git", args: &["unpack-objects"], input: PACK, len: None, env: ONE_MEG },
+		run("n.git", &["count-objects"]),
+		// A big loose blob packed.
+		capture("huge", "r", &["rev-parse", "HEAD:huge"]),
+		Step::Run { cwd: "u.git", args: &["pack-objects", "--stdout"], stdin: b"${huge}\n", env: LIMIT },
+		// A required clean filter given the file as it's read.
+		setup("r", &["config", "filter.devnull.clean", "cat >/dev/null"]),
+		setup("r", &["config", "filter.devnull.required", "true"]),
+		write("r/.gitattributes", b"30MB filter=devnull\n"),
+		write("r/30MB", spaces(3 << 20, b'\n')),
+		run_env("r", &["add", "30MB"], ONE_MEG),
+		run("r", &["ls-files", "-s", "30MB"]),
+	];
+	scenario("big-blobs-alloc-limit", &steps, &["r", "c", "u.git"]);
+}
+
+/// A pack that comes in is written to a file as it does and read from there, as git's `index-pack` writes and maps it:
+/// never held whole, so a pack many times `GIT_ALLOC_LIMIT` is taken in under it, by `index-pack --stdin`,
+/// `unpack-objects`, a clone, a fetch, a push received and a bundle unbundled.
+#[test]
+#[ignore = "M3"]
+fn received_packs_fit_under_the_allocation_limit() {
+	const LIMIT: &[(&str, &str)] = &[("GIT_ALLOC_LIMIT", "1m")];
+	// Forty files of 100 KB of noise: a pack of 4 MB that compresses to nothing less.
+	let noise = |seed: u32| -> &'static [u8] {
+		let mut state = seed;
+		leak_slice(
+			(0..100_000)
+				.map(|_| {
+					state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+					(state >> 16) as u8
+				})
+				.collect(),
+		)
+	};
+	let mut steps = vec![setup(".", &["init", "-q", "-b", "main", "r"])];
+	for i in 0..40 {
+		steps.push(write(leak_str(format!("r/f{i}")), noise(i)));
+	}
+	steps.extend([
+		setup("r", &["add", "."]),
+		setup("r", &["commit", "-q", "-m", "noise"]),
+		setup("r", &["repack", "-a", "-d", "-q"]),
+		find("pack", "r/.git/objects/pack", ".pack"),
+		setup(".", &["init", "-q", "--bare", "i.git"]),
+		Step::RunInput { cwd: "i.git", args: &["index-pack", "--stdin"], input: "r/.git/objects/pack/${pack}", len: None, env: LIMIT },
+		setup(".", &["init", "-q", "--bare", "u.git"]),
+		Step::RunInput { cwd: "u.git", args: &["unpack-objects"], input: "r/.git/objects/pack/${pack}", len: None, env: LIMIT },
+		run("u.git", &["count-objects"]),
+		run_env(".", &["clone", "-q", "--no-local", "--bare", "r", "c.git"], LIMIT),
+		setup(".", &["init", "-q", "--bare", "f.git"]),
+		run_env("f.git", &["-c", "fetch.unpackLimit=1", "fetch", "-q", "../r", "main:main"], LIMIT),
+		setup("r", &["bundle", "create", "-q", "../all.bundle", "main"]),
+		setup(".", &["init", "-q", "--bare", "b.git"]),
+		run_env("b.git", &["bundle", "unbundle", "../all.bundle"], LIMIT),
+	]);
+	scenario("received-packs-alloc-limit", &steps, &["i.git", "u.git", "c.git", "f.git"]);
+}
+
+/// A pack that's sent or written is written as it's made, as git's `pack-objects` writes it (to the connection, or to a
+/// file by way of a temporary name), and an HTTP request or response passed on as it goes: so a pack many times
+/// `GIT_ALLOC_LIMIT` is sent under it by `pack-objects --stdout`, `pack-objects` to a file, `bundle create`, a push
+/// over a local path, `file://`, `git://` and smart HTTP, and fetched over smart HTTP.
+#[test]
+#[ignore = "M3"]
+fn sent_packs_fit_under_the_allocation_limit() {
+	if !have_git() || Command::new("perl").env("PATH", oracle::path()).arg("-v").output().is_err() {
+		eprintln!("git or perl isn't installed; skipping");
+		return;
+	}
+	const LIMIT: &[(&str, &str)] = &[("GIT_ALLOC_LIMIT", "1m")];
+	// Forty files of 100 KB of noise: a pack of 4 MB that compresses to nothing less.
+	let noise = |seed: u32| -> &'static [u8] {
+		let mut state = seed;
+		leak_slice(
+			(0..100_000)
+				.map(|_| {
+					state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+					(state >> 16) as u8
+				})
+				.collect(),
+		)
+	};
+	let (_server, port) = http_server("sent-alloc-limit", |_| {});
+	let url = |repo: &str| leak_str(format!("http://127.0.0.1:{port}${{ROOT}}/{repo}"));
+	let mut steps = vec![setup(".", &["init", "-q", "-b", "main", "r"])];
+	for i in 0..40 {
+		steps.push(write(leak_str(format!("r/f{i}")), noise(i + 100)));
+	}
+	steps.extend([
+		setup("r", &["add", "."]),
+		setup("r", &["commit", "-q", "-m", "noise"]),
+		setup("r", &["repack", "-a", "-d", "-q"]),
+		// (git makes no directory for a pack written elsewhere.)
+		write("out/README", b"packs\n"),
+		Step::Run { cwd: "r", args: &["pack-objects", "--revs", "--all", "--stdout"], stdin: b"", env: LIMIT },
+		Step::Run { cwd: "r", args: &["pack-objects", "--revs", "--all", "../out/p"], stdin: b"", env: LIMIT },
+		find("written", "out", ".idx"),
+		run(".", &["verify-pack", "out/${written}"]),
+		run_env("r", &["bundle", "create", "-q", "../all.bundle", "main"], LIMIT),
+		run("r", &["bundle", "verify", "-q", "../all.bundle"]),
+		setup(".", &["init", "-q", "--bare", "local.git"]),
+		run_env("r", &["push", "-q", "../local.git", "main"], LIMIT),
+		setup(".", &["init", "-q", "--bare", "file.git"]),
+		run_env("r", &["push", "-q", "file://${ROOT}/file.git", "main"], LIMIT),
+		setup(".", &["init", "-q", "--bare", "daemon.git"]),
+		Step::Daemon { args: &["--export-all", "--base-path=${ROOT}", "--enable=receive-pack"] },
+		run_env("r", &["push", "-q", "git://127.0.0.1:${PORT}/daemon.git", "main"], LIMIT),
+		Step::StopDaemon,
+		setup(".", &["init", "-q", "--bare", "web.git"]),
+		setup("web.git", &["config", "http.receivepack", "true"]),
+		run_env("r", leak_slice(vec!["push", "-q", url("web.git"), "main"]), LIMIT),
+		setup(".", &["init", "-q", "--bare", "fetched.git"]),
+		run_env("fetched.git", leak_slice(vec!["fetch", "-q", url("web.git"), "main:main"]), LIMIT),
+	]);
+	scenario("sent-packs-alloc-limit", &steps, &["out", "local.git", "file.git", "daemon.git", "web.git", "fetched.git"]);
+}
+
+/// grep's threads have stacks big enough for matching by backtracking; where the address space is limited (`ulimit -v`)
+/// and can't hold them all, those that can't start leave their files to grep itself.
+#[test]
+#[ignore = "M4"]
+fn grep_threads_fit_a_limited_address_space() {
+	let dir = std::env::temp_dir().join(format!("gowonow-grep-ulimit-{}", std::process::id()));
+	std::fs::create_dir_all(&dir).expect("a new directory");
+	let run = |script: &str| {
+		Command::new("sh")
+			.args(["-c", script, OURS])
+			.current_dir(&dir)
+			.env_clear()
+			.env("PATH", oracle::path())
+			.env("HOME", &dir)
+			.env("GIT_CONFIG_NOSYSTEM", "1")
+			.env("GIT_AUTHOR_NAME", "A")
+			.env("GIT_AUTHOR_EMAIL", "a@a")
+			.env("GIT_COMMITTER_NAME", "C")
+			.env("GIT_COMMITTER_EMAIL", "c@c")
+			.output()
+			.expect("running sh")
+	};
+	let made = run("\"$0\" init -q r && cd r && for i in $(seq 40); do echo \"line $i\" > f$i; done && \"$0\" add . && \"$0\" commit -q -m one");
+	// (Sixteen threads' stacks are 4 GiB; the limit is 2.)
+	let limited = run("ulimit -v 2097152 && cd r && exec \"$0\" -c grep.threads=16 grep -c line");
+	let free = run("cd r && exec \"$0\" -c grep.threads=16 grep -c line");
+	std::fs::remove_dir_all(&dir).expect("removing the directory");
+	assert!(made.status.success(), "setting up: {}", String::from_utf8_lossy(&made.stderr));
+	assert!(limited.status.success(), "grep under ulimit -v failed: {}", String::from_utf8_lossy(&limited.stderr));
+	assert_eq!(String::from_utf8_lossy(&limited.stdout), String::from_utf8_lossy(&free.stdout));
+}
+
+/// A step run on both sides under [`LIMITED`]'s limits.
+fn limited<'a>(cwd: &'a str, args: &'a [&'a str]) -> Step<'a> {
+	Step::Run { cwd, args, stdin: b"", env: &[LIMITED] }
+}
+
+/// Run gowonow in `side` under [`LIMITED`]'s limits: it has to end of itself (not be stopped, nor run out of memory),
+/// and, where `complaint` (what git says, in its words) isn't empty, with a coded message of its own. Which code isn't
+/// checked: the message map is for comparing with the oracle, and this runs gowonow alone.
+fn ends(side: &Side, cwd: &str, args: &[&str], complaint: &str) {
+	let (status, out, err) = side.exec(OURS, cwd, args, b"", &[LIMITED]);
+	assert!((0..=128).contains(&status), "`{}` didn't end of itself (status {status}):\n{out}{err}", args.join(" "));
+	assert!(complaint.is_empty() || messages::has_code(&err), "`{}` didn't complain ({complaint:?}) with a code (status {status}):\n{out}{err}", args.join(" "));
+}
+
+/// Run git in `side`, which must succeed.
+fn git_in(side: &Side, cwd: &str, args: &[&str]) {
+	let (status, out, err) = side.exec("git", cwd, args, b"", &[]);
+	assert_eq!(status, 0, "git {args:?}:\n{out}{err}");
+}
+
+/// Replaces the loose file of tag `t2` with tag `t3`'s, a tag of `t2`: `t2`, as stored under its name, then names
+/// itself.
+const PLANT_TAG: &[u8] = b"p() { echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }\n\
+t2=$(git rev-parse t2) && t3=$(git rev-parse t3) && chmod u+w \"$(p $t2)\" && cp \"$(p $t3)\" \"$(p $t2)\"\n";
+
+/// Three tags in `side`'s `r`, each of the one before: `t1` of the commit, `t2` of `t1`, `t3` of `t2`.
+fn tag_chain(side: &Side) {
+	for args in [&["init", "-q", "-b", "main", "r"][..], &["-C", "r", "commit", "-q", "--allow-empty", "-m", "one"], &["-C", "r", "tag", "-a", "-m", "t1", "t1"]]
+	{
+		git_in(side, ".", args);
+	}
+	for (tag, of) in [("t2", "t1"), ("t3", "t2")] {
+		git_in(side, "r", &["-c", "advice.nestedTag=false", "tag", "-a", "-m", tag, tag, of]);
+	}
+}
+
+/// A loose tag that, read under its name, tags itself: refused where git checks what it reads against its name
+/// (`hash mismatch`), and where git doesn't, and so loops forever or until memory runs out,
+/// a `tag cycle` said.
+#[test]
+#[ignore = "M1"]
+fn tags_that_tag_themselves_end() {
+	let mut steps = vec![
+		setup(".", &["init", "-q", "-b", "main", "r"]),
+		setup("r", &["commit", "-q", "--allow-empty", "-m", "one"]),
+		setup("r", &["tag", "-a", "-m", "t1", "t1"]),
+		setup("r", &["-c", "advice.nestedTag=false", "tag", "-a", "-m", "t2", "t2", "t1"]),
+		setup("r", &["-c", "advice.nestedTag=false", "tag", "-a", "-m", "t3", "t3", "t2"]),
+		Step::Script { path: "r/plant", contents: PLANT_TAG },
+		setup("r", &["-c", "alias.plant=!sh plant", "plant"]),
+	];
+	let commands: [&[&str]; 15] = [
+		&["rev-parse", "t2^{commit}"],
+		&["rev-parse", "t3^{}"],
+		&["rev-parse", "t3~0"],
+		&["show-ref", "-d"],
+		&["log", "--oneline", "--decorate", "-1", "main"],
+		&["log", "--oneline", "t3"],
+		&["describe", "--tags"],
+		&["name-rev", "--tags", "main"],
+		&["cat-file", "-t", "t3^{}"],
+		&["ls-tree", "t3"],
+		&["blame", "--", "x", "t3"],
+		&["grep", "x", "t3"],
+		&["tag", "--contains", "main"],
+		&["fsck"],
+		&["pack-refs", "--all"],
+	];
+	steps.extend(commands.map(|args| limited("r", args)));
+	scenario("hostile-tag-cycle", &steps, &[]);
+	// What git loops on.
+	if !have_git() {
+		return;
+	}
+	let side = Side::new("hostile-tag-cycle-loops", "ours");
+	tag_chain(&side);
+	std::fs::write(side.root.join("r/plant"), PLANT_TAG).expect("writing the script");
+	git_in(&side, "r", &["-c", "alias.plant=!sh plant", "plant"]);
+	let loops: [&[&str]; 7] = [
+		&["for-each-ref", "--format=%(objectname) %(*objectname)"],
+		&["tag", "-l", "--format=%(*objecttype)"],
+		&["show", "t2"],
+		&["rev-list", "--objects", "--all"],
+		&["fast-export", "--all"],
+		&["bundle", "create", "../b.bundle", "--all"],
+		&["cat-file", "commit", "t2"],
+	];
+	for args in loops {
+		ends(&side, "r", args, "tag cycle");
+	}
+}
+
+/// Objects whose loose files hold another object of their type (a commit, a tag, a blob): where git parses what it reads
+/// and checks it against its name (`merge-base`'s commits, what `diff`'s and `show`'s tags lead to), it says `hash
+/// mismatch` as git does; where it reads what's named unchecked, so does gowonow.
+#[test]
+#[ignore = "M1"]
+fn objects_that_are_not_what_they_are_named() {
+	// `plant <victim> <other>`: the victim's loose file replaced by the other's.
+	const PLANT: &[u8] = b"p() { echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }\n\
+v=$(git rev-parse \"$1\") && o=$(git rev-parse \"$2\") && chmod u+w \"$(p $v)\" && cp \"$(p $o)\" \"$(p $v)\"\n";
+	let mut steps = Vec::new();
+	for (repo, victim, other) in [("c", "main~1", "main~2"), ("t", "t1", "t2"), ("b", "main~1:f", "main:f")] {
+		steps.extend([setup(".", leaked_strs(&["init", "-q", "-b", "main", repo])), Step::Script { path: leak_str(format!("{repo}/plant")), contents: PLANT }]);
+		for i in 1..=3 {
+			let text = leak_str(format!("{i}\n"));
+			steps.extend([
+				write(leak_str(format!("{repo}/f")), text.as_bytes()),
+				write(leak_str(format!("{repo}/d/g{i}")), text.as_bytes()),
+				setup(repo, &["add", "-A"]),
+				setup(repo, leaked_strs(&["commit", "-q", "-m", leak_str(format!("c{i}"))])),
+			]);
+		}
+		steps.extend([
+			setup(repo, &["tag", "-a", "-m", "t1", "t1", "main~1"]),
+			setup(repo, &["tag", "-a", "-m", "t2", "t2", "main"]),
+			setup(repo, &["branch", "side", "main~1"]),
+			setup(repo, leaked_strs(&["-c", "alias.plant=!sh plant", "plant", victim, other])),
+		]);
+		let commands: [&[&str]; 9] = [
+			&["merge-base", "main", "side"],
+			&["merge-base", "--all", "t2", "t1"],
+			&["diff", "side", "main"],
+			&["diff", "t1", "t2"],
+			&["show", "-s", "side"],
+			&["show", "-s", "t1"],
+			&["show", "-s", "t1", "main"],
+			&["fast-export", "--all"],
+			&["fast-export", "main"],
+		];
+		steps.extend(commands.map(|args| limited(repo, args)));
+	}
+	scenario("hostile-hash-mismatch", &steps, &[]);
+}
+
+/// Commits that are their own ancestors, by a damaged loose object or grafts: what orders or weighs them by their
+/// ancestry (a commit-graph's generations, `blame`, bisection) says so, where git loops or runs out of memory.
+#[test]
+#[ignore = "M4"]
+fn commits_that_are_their_own_ancestors_end() {
+	if !have_git() {
+		return;
+	}
+	let side = Side::new("hostile-commit-cycle", "ours");
+	// `c2`: the first commit's loose file replaced by one whose parent is the second.
+	const PLANT: &[u8] = b"p() { echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }\n\
+one=$(git rev-parse HEAD^) && two=$(git rev-parse HEAD) && tree=$(git rev-parse HEAD^^{tree}) &&\n\
+new=$(printf 'tree %s\\nparent %s\\nauthor A <a@a> 1 +0000\\ncommitter C <c@c> 1 +0000\\n\\none\\n' $tree $two | git hash-object -t commit -w --stdin) &&\n\
+chmod u+w \"$(p $one)\" && cp \"$(p $new)\" \"$(p $one)\"\n";
+	for repo in ["c2", "graft"] {
+		git_in(&side, ".", &["init", "-q", "-b", "main", repo]);
+		std::fs::write(side.root.join(repo).join("a"), "a\n").expect("writing a file");
+		git_in(&side, repo, &["add", "a"]);
+		git_in(&side, repo, &["commit", "-q", "-m", "one"]);
+		std::fs::write(side.root.join(repo).join("b"), "b\n").expect("writing a file");
+		git_in(&side, repo, &["add", "b"]);
+		git_in(&side, repo, &["commit", "-q", "-m", "two"]);
+	}
+	std::fs::write(side.root.join("c2/plant"), PLANT).expect("writing the script");
+	git_in(&side, "c2", &["-c", "alias.plant=!sh plant", "plant"]);
+	git_in(&side, "graft", &["-c", "alias.g=!echo $(git rev-parse HEAD^) $(git rev-parse HEAD) >.git/info/grafts", "g"]);
+	ends(&side, "c2", &["blame", "a"], "is its own ancestor");
+	ends(&side, "c2", &["commit-graph", "write", "--reachable"], "is its own ancestor");
+	ends(&side, "c2", &["gc", "-q"], "is its own ancestor");
+	for repo in ["c2", "graft"] {
+		ends(&side, repo, &["rev-list", "--bisect", "HEAD"], "their own ancestors");
+		for args in [
+			&["log", "--oneline"][..],
+			&["rev-list", "--count", "HEAD"],
+			&["merge-base", "--all", "HEAD", "HEAD~1"],
+			&["name-rev", "HEAD"],
+			&["shortlog", "-s", "HEAD"],
+		] {
+			ends(&side, repo, args, "");
+		}
+	}
+}

@@ -1,0 +1,271 @@
+//! Options, alone and where they clash: what `tests/fuzz/options/ogz.sh` (every option of every command) found missing,
+//! a case or two of each kind.
+
+use super::*;
+
+/// A history with a rename, a merge, a tag of each kind, notes and a copy with changes in its index and work tree.
+fn history() -> Vec<Step<'static>> {
+	vec![
+		setup(".", &["init", "-q", "-b", "main", "repo"]),
+		write("repo/f", b"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n"),
+		write("repo/d/g", b"a\nb\nc\nd\ne\nf\ng\nh\n"),
+		write("repo/empty", b""),
+		setup("repo", &["add", "."]),
+		setup("repo", &["commit", "-q", "-m", "first"]),
+		setup("repo", &["tag", "light"]),
+		write("repo/f", b"line 1\nline 2\nline three\nline 4\nline 5\nline 6\nline 7\nline 8\n"),
+		setup("repo", &["commit", "-q", "-a", "-m", "second"]),
+		setup("repo", &["mv", "d/g", "d/h"]),
+		setup("repo", &["mv", "empty", "void"]),
+		setup("repo", &["commit", "-q", "-m", "third: move"]),
+		setup("repo", &["checkout", "-q", "-b", "topic", "light"]),
+		write("repo/d/g", b"a\nb\nc\nd\ne\nf\ng\nh\ni\n"),
+		setup("repo", &["commit", "-q", "-a", "-m", "topic one"]),
+		write("repo/new", b"new\n"),
+		setup("repo", &["add", "new"]),
+		setup("repo", &["commit", "-q", "-m", "topic two"]),
+		setup("repo", &["checkout", "-q", "main"]),
+		setup("repo", &["merge", "-q", "-m", "merge", "topic"]),
+		setup("repo", &["tag", "-a", "-m", "annotated", "ann"]),
+		write("repo/f", b"line 1\nline 2\nline three\nline 4\nline 5\nline six\nline 7\nline 8\n"),
+	]
+}
+
+#[test]
+#[ignore = "M4"]
+fn diff_options() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	steps.extend([
+		// One file followed, and where it can't be.
+		run("repo", &["diff", "--follow", "light", "HEAD", "--", "d/h"]),
+		run("repo", &["diff", "--follow", "light", "--", "d/h"]),
+		run("repo", &["diff", "--follow"]),
+		run("repo", &["diff-tree", "--follow", "-r", "light", "HEAD", "--", "d/h"]),
+		run("repo", &["diff-index", "--follow", "light", "--", "d/h"]),
+		run("repo", &["diff-files", "--follow", "--", "f"]),
+		run("repo", &["diff-files", "--follow"]),
+		run("repo", &["diff-tree", "--follow", "-r", "light", "HEAD", "--", "d", "f"]),
+		// Revision options where nothing's walked.
+		run("repo", &["diff", "--all"]),
+		run("repo", &["diff", "--tags", "--stat"]),
+		run("repo", &["diff-tree", "--all"]),
+		run("repo", &["diff-index", "--branches=top*", "--name-status"]),
+		run("repo", &["diff-files", "--all"]),
+		run("repo", &["diff-tree", "HEAD:d", "light:d"]),
+		run("repo", &["diff-tree", "HEAD:f", "light:f"]),
+		run("repo", &["diff-index", "HEAD:f"]),
+		run("repo", &["diff-index", "HEAD:d"]),
+		// The order errors come in.
+		run("repo", &["log", "--foo", "nosuch"]),
+		run("repo", &["log", "nosuch", "--foo"]),
+		run("repo", &["log", "--max-count=x", "nosuch"]),
+		run("repo", &["diff", "--stat=x", "nosuch"]),
+		run("repo", &["log", "-q", "-1"]),
+		run("repo", &["log", "-q", "-p", "-1", "light"]),
+		run("repo", &["show", "-q", "HEAD"]),
+		// What renames are found among, and by what.
+		run("repo", &["diff", "-M", "--name-status", "light", "topic~2", "main"]),
+		run("repo", &["diff", "-M", "--name-status", "light", "main"]),
+		run("repo", &["diff", "-M", "--no-rename-empty", "--name-status", "light", "main"]),
+		run("repo", &["diff-tree", "-r", "-M", "--no-rename-empty", "light", "main"]),
+		run("repo", &["log", "-M", "--no-rename-empty", "--name-status", "--format=%s"]),
+		run("repo", &["diff", "--anchored=line 4", "light"]),
+		run("repo", &["diff", "--output=out", "light"]),
+		check(".", &["hash-object", "repo/out"]),
+		run("repo", &["diff", "--output=nosuch/out", "light"]),
+		run("repo", &["diff", "--line-prefix=> ", "--ignore-submodules=x"]),
+		run("repo", &["diff", "--no-stat", "--no-patch", "light"]),
+	]);
+	scenario("diff-options", &steps, &["repo"]);
+}
+
+/// `diff.<driver>.algorithm`, and the options that go before it.
+#[test]
+#[ignore = "M4"]
+fn diff_driver_algorithm() {
+	if !have_git() {
+		return;
+	}
+	let (old, new) = (
+		&b"#include <stdio.h>\n\nint frobnitz(int foo)\n{\n    int i;\n    for (i = 0; i < 10; i++)\n    {\n        printf(\"%d\", foo);\n    }\n}\n\nint main(void)\n{\n    frobnitz(2);\n}\n"[..],
+		&b"#include <stdio.h>\n\nint fib(int n)\n{\n    if (n > 2)\n    {\n        return fib(n - 1) + fib(n - 2);\n    }\n    return 1;\n}\n\nint frobnitz(int foo)\n{\n    int i;\n    for (i = 0; i < 10; i++)\n    {\n        printf(\"%d\", foo);\n    }\n}\n\nint main(void)\n{\n    frobnitz(fib(10));\n}\n"[..],
+	);
+	let steps = [
+		setup(".", &["init", "-q", "repo"]),
+		write("repo/x.c", old),
+		write("repo/.gitattributes", b"*.c diff=mine\n"),
+		setup("repo", &["add", "."]),
+		write("repo/x.c", new),
+		run("repo", &["-c", "diff.mine.algorithm=myers", "diff"]),
+		run("repo", &["-c", "diff.mine.algorithm=histogram", "diff"]),
+		run("repo", &["-c", "diff.mine.algorithm=patience", "diff", "--stat"]),
+		run("repo", &["-c", "diff.mine.algorithm=patience", "diff", "--diff-algorithm=myers"]),
+		run("repo", &["-c", "diff.mine.algorithm=patience", "-c", "diff.algorithm=myers", "diff"]),
+		run("repo", &["-c", "diff.mine.algorithm=nonesuch", "diff"]),
+	];
+	scenario("diff-driver-algorithm", &steps, &["repo"]);
+}
+
+#[test]
+#[ignore = "M6"]
+fn format_patch_options() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	steps.extend([
+		run("repo", &["format-patch", "--stdout", "-1", "--follow", "--", "d/h"]),
+		run("repo", &["format-patch", "--stdout", "--follow", "light..main", "--", "d/h"]),
+		run("repo", &["format-patch", "--stdout", "HEAD:f"]),
+		run("repo", &["format-patch", "--stdout", "HEAD:d"]),
+		run("repo", &["format-patch", "--stdout", "--author=nobody", "light"]),
+		run("repo", &["format-patch", "--stdout", "--no-merges", "--reverse", "light"]),
+		run("repo", &["format-patch", "--stdout", "--grep=topic", "--all"]),
+		run("repo", &["format-patch", "--name-only", "light"]),
+		run("repo", &["format-patch", "--check", "light"]),
+		run("repo", &["format-patch", "--remerge-diff", "light"]),
+		run("repo", &["format-patch", "--stdout", "-o", "x", "light"]),
+		run("repo", &["format-patch", "--output=all", "light"]),
+		check(".", &["hash-object", "repo/all"]),
+		run("repo", &["format-patch", "--interdiff=nosuch", "-1"]),
+		run("repo", &["format-patch", "--no-creation-factor", "-1"]),
+		run("repo", &["format-patch", "--foo", "nosuch"]),
+		run("repo", &["range-diff", "--left-only", "light..topic", "light..main"]),
+		run("repo", &["range-diff", "--no-notes", "-s", "light", "topic", "main"]),
+		run("repo", &["range-diff", "--follow", "light", "topic", "main"]),
+		run("repo", &["range-diff", "--creation-factor=x", "light", "topic", "main"]),
+		run("repo", &["range-diff", "--no-left-only", "--right", "light", "topic", "main"]),
+		run("repo", &["range-diff", "--foo"]),
+	]);
+	scenario("format-patch-options", &steps, &["repo"]);
+}
+
+#[test]
+#[ignore = "M5"]
+fn stash_and_reflog_options() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	steps.extend([
+		setup("repo", &["stash"]),
+		run("repo", &["stash", "show", "--", "f"]),
+		run("repo", &["stash", "show", "stash@{0}", "--", "f"]),
+		run("repo", &["stash", "show", "--follow"]),
+		run("repo", &["stash", "show", "--all"]),
+		run("repo", &["stash", "show", "nosuch"]),
+		run("repo", &["stash", "show", "stash@{4}"]),
+		run("repo", &["stash", "show", "HEAD", "light"]),
+		run("repo", &["reflog", "show", "f"]),
+		run("repo", &["reflog", "f"]),
+		run("repo", &["reflog", "show", "main", "--", "d"]),
+		run("repo", &["rev-list", "-g", "HEAD"]),
+		run("repo", &["rev-list", "--progress=counting", "HEAD"]),
+		run("repo", &["blame", "--relative-date", "--follow", "f", "--foo"]),
+		run("repo", &["blame", "--name-only", "--name-status", "f"]),
+		run("repo", &["blame", "--line-porcelain", "--no-porcelain", "f"]),
+		run("repo", &["blame", "--ignore-revs-file=nosuch", "f"]),
+	]);
+	scenario("stash-and-reflog-options", &steps, &["repo"]);
+}
+
+#[test]
+#[ignore = "M2"]
+fn index_command_options() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	steps.extend([
+		run("repo", &["update-index", "--assume-unchanged", "--no-skip-worktree", "f"]),
+		run("repo", &["ls-files", "-v"]),
+		run("repo", &["update-index", "--verbose", "--chmod=+x", "--no-assume-unchanged", "f"]),
+		run("repo", &["update-index", "--chmod=+x", "--force-remove", "new"]),
+		run("repo", &["ls-files", "-s"]),
+		run("repo", &["add", "-n", "--renormalize", "."]),
+		run("repo", &["add", "-u", "--ignore-removal"]),
+		run("repo", &["reset", "-N", "light"]),
+		run("repo", &["status", "--short"]),
+		run("repo", &["reset", "-N", "--hard"]),
+		run("repo", &["add", "-v", "--refresh", "."]),
+		run("repo", &["status", "--porcelain=v2", "--show-stash"]),
+		run("repo", &["stash"]),
+		run("repo", &["status", "--porcelain=v2", "--show-stash"]),
+		run("repo", &["-c", "status.showStash", "status", "--porcelain=v2", "-b"]),
+		run("repo", &["-c", "status.showStash", "status"]),
+		run("repo", &["-c", "status.showStash", "status", "--no-show-stash"]),
+		run("repo", &["show-ref", "--no-hash"]),
+		run("repo", &["show-ref", "--exclude-existing", "--verify"]),
+		run("repo", &["hash-object", "-t", "nonesuch"]),
+		run("repo", &["hash-object", "--stdin", "--stdin"]),
+		run("repo", &["cat-file", "--allow-unknown-type", "blob", "HEAD:f"]),
+		run("repo", &["grep", "--context=", "three"]),
+		run("repo", &["grep", "--context=x", "three"]),
+		run("repo", &["bisect", "--first-parent", "start"]),
+		run("repo", &["replay", "--onto=light", "--advance=topic", "light..topic"]),
+		run("repo", &["rebase", "--abort", "--skip"]),
+		run("repo", &["rebase", "--quit", "--no-exec"]),
+		run("repo", &["rebase", "--fork-point", "HEAD~1"]),
+		run("repo", &["merge", "--log=x", "topic"]),
+		run("repo", &["init", "--separate-git-dir=", "other"]),
+	]);
+	scenario("index-command-options", &steps, &["repo"]);
+}
+
+/// Tags moved by a fetch, the updates it doesn't check, and what `remote` says of it all.
+#[test]
+#[ignore = "M7"]
+fn fetch_and_remote_options() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	steps.extend([
+		setup(".", &["init", "-q", "-b", "main", "copy"]),
+		setup("copy", &["remote", "add", "origin", "../repo"]),
+		run("copy", &["fetch", "origin"]),
+		setup("repo", &["tag", "-f", "light", "topic"]),
+		setup("repo", &["branch", "-f", "topic", "light~1"]),
+		run("copy", &["fetch", "--no-show-forced-updates", "origin"]),
+		run("copy", &["fetch", "origin", "refs/tags/light:refs/tags/light"]),
+		run("copy", &["fetch", "-f", "origin", "refs/tags/light:refs/tags/light"]),
+		run("copy", &["reflog", "refs/remotes/origin/topic"]),
+		setup("repo", &["branch", "-D", "topic"]),
+		run("copy", &["remote", "show", "origin"]),
+		run("copy", &["remote", "show", "-n", "origin"]),
+		run("copy", &["remote", "prune", "-n", "origin"]),
+		run("copy", &["fetch", "--porcelain", "--prune", "origin"]),
+		run("copy", &["remote", "add", "--mirror=fetch", "-m", "main", "other", "../repo"]),
+		run("copy", &["remote", "rename", "origin", "there"]),
+		run("copy", &["config", "--local", "--list"]),
+		run("copy", &["remote", "remove", "other"]),
+		run("copy", &["fetch", "--jobs=x"]),
+	]);
+	scenario("fetch-and-remote-options", &steps, &["repo"]);
+}
+
+/// Every option a command has, for shells' completion and `send-email`.
+#[test]
+#[ignore = "M9"]
+fn completion_helper() {
+	if !have_git() {
+		return;
+	}
+	let mut steps = history();
+	for args in [
+		&["format-patch", "--git-completion-helper"][..],
+		&["format-patch", "--git-completion-helper-all"],
+		&["diff", "--git-completion-helper"],
+		&["log", "--git-completion-helper"],
+		&["commit", "--git-completion-helper"],
+		&["remote", "--git-completion-helper"],
+		&["remote", "add", "--git-completion-helper"],
+		&["stash", "push", "--git-completion-helper-all"],
+	] {
+		steps.push(run("repo", args));
+	}
+	scenario("completion-helper", &steps, &["repo"]);
+}

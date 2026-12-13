@@ -1,0 +1,457 @@
+//! Standard error compared by message code, as `tests/support/messages.map` says (its format is told there): the
+//! reference git's lines are mapped to codes by the map's rules, and gowonow's coded lines (`error[E00123]: ...`,
+//! `warning[W00123]: ...`) give theirs. A line of the reference's that no rule matches is an "unmapped message",
+//! reported as such.
+#![allow(dead_code)]
+
+use std::sync::OnceLock;
+
+/// What a rule says gowonow prints in place of a line of the reference's.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+	/// A code, `E00123`, or a class of them, `E001xx` (`x` for any digit; `?05820` for E05820 or W05820).
+	Code(String),
+	/// The very line (git's form kept).
+	Same,
+	/// An uncoded line the same pattern matches, with the same text in each `{*}` as the reference's line.
+	Like,
+	/// Nothing to compare.
+	Skip,
+	/// The start of a usage text, which runs to the end of standard error.
+	Usage,
+}
+
+/// The code gowonow gives its usage printed alone: what a reference's usage block with no coded line before it counts as.
+const USAGE_ALONE: &str = "E00007";
+
+struct Rule {
+	target: Target,
+	/// The pattern in pieces: literal text, with a run of any characters (a `*` or a `{*}`) between each two.
+	pieces: Vec<String>,
+	/// For each run between two pieces, whether it was a `{*}`: its text compared between the two sides.
+	compared: Vec<bool>,
+	/// The patterns of the rule's `+` lines, in pieces: the reference's next lines, one each, in turn.
+	more: Vec<Vec<String>>,
+}
+
+const MAP: &str = include_str!("messages.map");
+
+fn rules() -> &'static [Rule] {
+	static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+	RULES.get_or_init(|| parse(MAP).unwrap_or_else(|e| panic!("tests/support/messages.map: {e}")))
+}
+
+fn parse(text: &str) -> Result<Vec<Rule>, String> {
+	let mut rules: Vec<Rule> = Vec::new();
+	for (n, line) in text.lines().enumerate() {
+		if line.trim().is_empty() || line.trim_start().starts_with('#') {
+			continue;
+		}
+		let Some((target, pattern)) = line.split_once('\t') else {
+			return Err(format!("line {}: want <target><TAB><pattern>", n + 1));
+		};
+		let (pieces, compared) = pattern_pieces(pattern);
+		let target = match target {
+			"+" => {
+				let Some(rule) = rules.last_mut() else {
+					return Err(format!("line {}: a `+` line continues the rule above, and there is none", n + 1));
+				};
+				if !matches!(rule.target, Target::Code(_) | Target::Skip) {
+					return Err(format!("line {}: only a code, a class or `-` rule can go on over `+` lines, not {:?}", n + 1, rule.target));
+				}
+				rule.more.push(pieces);
+				continue;
+			}
+			"=" => Target::Same,
+			"~" => Target::Like,
+			"-" => Target::Skip,
+			"U" => Target::Usage,
+			code if is_code_pattern(code) => Target::Code(code.to_owned()),
+			other => return Err(format!("line {}: {other:?} is no target (E00123, W00123, E001xx, ?00123, =, ~, -, U or +)", n + 1)),
+		};
+		rules.push(Rule { target, pieces, compared, more: Vec::new() });
+	}
+	Ok(rules)
+}
+
+/// A pattern in pieces: literal text, with a run of any characters between each two; and for each run, whether it was
+/// a `{*}`.
+fn pattern_pieces(pattern: &str) -> (Vec<String>, Vec<bool>) {
+	let mut pieces = vec![String::new()];
+	let mut compared = Vec::new();
+	let mut chars = pattern.chars();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => match chars.next() {
+				Some(next @ ('*' | '\\')) => pieces.last_mut().expect("one piece at least").push(next),
+				Some(next) => {
+					let piece = pieces.last_mut().expect("one piece at least");
+					piece.push('\\');
+					piece.push(next);
+				}
+				None => pieces.last_mut().expect("one piece at least").push('\\'),
+			},
+			'{' if chars.as_str().starts_with("*}") => {
+				chars.nth(1);
+				pieces.push(String::new());
+				compared.push(true);
+			}
+			'*' => {
+				pieces.push(String::new());
+				compared.push(false);
+			}
+			c => pieces.last_mut().expect("one piece at least").push(c),
+		}
+	}
+	(pieces, compared)
+}
+
+/// `E` (an error), `W` (a warning) or `?` (either), then five digits or `x`s.
+fn is_code_pattern(code: &str) -> bool {
+	code.len() == 6 && (code.starts_with('E') || code.starts_with('W') || code.starts_with('?')) && code[1..].bytes().all(|b| b.is_ascii_digit() || b == b'x')
+}
+
+/// If `pieces` (literal text with any run between each two) match the whole of `line`, the runs, in order. Each run
+/// but the last is as short as it can be (each piece found at its first place after the one before), so the runs are
+/// the same whichever side's line it is.
+fn runs<'l>(pieces: &[String], line: &'l str) -> Option<Vec<&'l str>> {
+	let [first, rest @ ..] = pieces else { return line.is_empty().then(Vec::new) };
+	let mut left = line.strip_prefix(first.as_str())?;
+	let Some((last, middle)) = rest.split_last() else { return left.is_empty().then(Vec::new) };
+	let mut runs = Vec::with_capacity(rest.len());
+	for piece in middle {
+		let at = left.find(piece.as_str())?;
+		runs.push(&left[..at]);
+		left = &left[at + piece.len()..];
+	}
+	if left.len() < last.len() || !left.ends_with(last.as_str()) {
+		return None;
+	}
+	runs.push(&left[..left.len() - last.len()]);
+	Some(runs)
+}
+
+/// Whether `line` is the whole of what `pieces` (literal text with any run between each two) matches.
+fn matches(pieces: &[String], line: &str) -> bool {
+	runs(pieces, line).is_some()
+}
+
+/// The text of `rule`'s `{*}`s in `line`, if the rule matches it.
+fn compared_runs<'l>(rule: &Rule, line: &'l str) -> Option<Vec<&'l str>> {
+	let runs = runs(&rule.pieces, line)?;
+	Some(runs.into_iter().zip(&rule.compared).filter(|(_, c)| **c).map(|(r, _)| r).collect())
+}
+
+/// The first rule, in the map's order, that matches the reference's lines from `at` on: its pattern `lines[at]`, and
+/// each of its `+` patterns the next line in turn.
+fn rule_at<'r>(rules: &'r [Rule], lines: &[&str], at: usize) -> Option<&'r Rule> {
+	rules.iter().find(|r| matches(&r.pieces, lines[at]) && r.more.iter().enumerate().all(|(k, more)| lines.get(at + 1 + k).is_some_and(|l| matches(more, l))))
+}
+
+/// A line of the reference's that must be among gowonow's uncoded lines.
+enum Wanted<'a> {
+	/// The very line (`=`, or standard output in a merged file).
+	Line(&'a str),
+	/// A line `rule` matches with these texts in its `{*}`s (`~`).
+	Like(&'a str, &'a Rule, Vec<&'a str>),
+}
+
+impl Wanted<'_> {
+	fn found_in(&self, got: &str) -> bool {
+		match self {
+			Wanted::Line(line) => got == *line,
+			Wanted::Like(_, rule, want) => compared_runs(rule, got).is_some_and(|runs| runs == *want),
+		}
+	}
+
+	fn describe(&self, kept: &str) -> String {
+		match self {
+			Wanted::Line(line) => format!("missing line{kept}: {line}\n"),
+			Wanted::Like(line, _, want) => format!("missing line like git's, with {want:?} where its pattern has {{*}}: {line}\n"),
+		}
+	}
+}
+
+/// The first of `want` not found among `got` in order, described.
+fn missing_in_order(want: &[Wanted], got: &[&str], kept: &str) -> Option<String> {
+	let mut rest = got.iter();
+	want.iter().find(|w| !rest.any(|g| w.found_in(g))).map(|w| w.describe(kept))
+}
+
+/// The reference's line `line` as `rule` makes it wanted, if it's to be found among gowonow's uncoded lines.
+fn wanted<'a>(rule: &'a Rule, line: &'a str) -> Option<Wanted<'a>> {
+	match rule.target {
+		Target::Same => Some(Wanted::Line(line)),
+		Target::Like => Some(Wanted::Like(line, rule, compared_runs(rule, line).expect("the rule matched"))),
+		Target::Code(_) | Target::Skip | Target::Usage => None,
+	}
+}
+
+/// What becomes of a line of the reference's that no rule matches.
+#[derive(Clone, Copy)]
+enum Unruled {
+	/// It is an unmapped message (standard error alone).
+	Unmapped,
+	/// It is wanted as it is (standard output, in a file holding both).
+	Output,
+}
+
+/// What the reference's lines want of gowonow's, as the rules read them.
+struct Reading<'a> {
+	/// The codes and classes, in order.
+	codes: Vec<&'a str>,
+	/// The lines to be found among gowonow's uncoded ones, in order.
+	lines: Vec<Wanted<'a>>,
+	/// The lines no rule matched, where those are unmapped messages.
+	unmapped: Vec<&'a str>,
+}
+
+/// The reference's output `git` read by `rules`. A rule with `+` lines takes all the lines it matched as one message.
+/// A usage block (a `U` rule's line and every line after it) counts as [`USAGE_ALONE`] when no line before it was
+/// mapped to a code, and as nothing otherwise.
+fn read<'a>(rules: &'a [Rule], git: &'a str, unruled: Unruled) -> Reading<'a> {
+	let lines: Vec<&str> = git.lines().collect();
+	let mut reading = Reading { codes: Vec::new(), lines: Vec::new(), unmapped: Vec::new() };
+	let mut at = 0;
+	while at < lines.len() {
+		let line = lines[at];
+		let Some(rule) = rule_at(rules, &lines, at) else {
+			match unruled {
+				Unruled::Unmapped => reading.unmapped.push(line),
+				Unruled::Output => reading.lines.push(Wanted::Line(line)),
+			}
+			at += 1;
+			continue;
+		};
+		match &rule.target {
+			Target::Usage => {
+				if reading.codes.is_empty() {
+					reading.codes.push(USAGE_ALONE);
+				}
+				break;
+			}
+			Target::Code(code) => reading.codes.push(code),
+			_ => reading.lines.extend(wanted(rule, line)),
+		}
+		at += 1 + rule.more.len();
+	}
+	reading
+}
+
+/// The code of one of gowonow's lines, `<word>[E00123]: ...` or `<word>[W00123]: ...` after optional white space.
+fn code_of(line: &str) -> Option<&str> {
+	let rest = line.trim_start();
+	let open = rest.find('[').filter(|&at| matches!(rest.as_bytes().get(at + 1), Some(b'E' | b'W')))?;
+	let word = &rest[..open];
+	let code = rest.get(open + 1..open + 7)?;
+	let well_formed = !word.is_empty()
+		&& word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+		&& code[1..].bytes().all(|b| b.is_ascii_digit())
+		&& rest[open + 7..].starts_with("]:");
+	well_formed.then_some(code)
+}
+
+fn code_fits(class: &str, code: &str) -> bool {
+	class.len() == code.len() && class.bytes().zip(code.bytes()).all(|(c, d)| c == d || c == b'x' || (c == b'?' && matches!(d, b'E' | b'W')))
+}
+
+/// Whether the codes (or classes) the reference's lines map to, `want`, are those gowonow said, `got`, in order, once
+/// each run of one code repeated is taken as one on each side (a message one side prints once per lookup and the other
+/// once); `Err` says how not.
+fn same_codes(mut want: Vec<&str>, mut got: Vec<&str>) -> Result<(), String> {
+	want.dedup();
+	got.dedup();
+	if want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| code_fits(w, g)) {
+		Ok(())
+	} else {
+		Err(format!("codes differ: git's messages map to {want:?}; gowonow said {got:?}\n"))
+	}
+}
+
+/// Whether gowonow's standard error `ours` says what the reference's `git` does, by code; `Err` says how not.
+pub fn same_stderr(git: &str, ours: &str) -> Result<(), String> {
+	same_stderr_by(rules(), git, ours)
+}
+
+/// As [`same_stderr`], by `rules`.
+fn same_stderr_by(rules: &[Rule], git: &str, ours: &str) -> Result<(), String> {
+	if git.is_empty() {
+		return if ours.is_empty() { Ok(()) } else { Err(format!("git printed nothing on standard error; gowonow printed:\n{ours}")) };
+	}
+	let reading = read(rules, git, Unruled::Unmapped);
+	if !reading.unmapped.is_empty() {
+		return Err(reading.unmapped.iter().map(|l| format!("unmapped message (add a rule to tests/support/messages.map): {l}\n")).collect());
+	}
+	let got_codes: Vec<&str> = ours.lines().filter_map(code_of).collect();
+	let got_lines: Vec<&str> = ours.lines().filter(|l| code_of(l).is_none()).collect();
+	let mut problems = same_codes(reading.codes, got_codes).err().unwrap_or_default();
+	problems.extend(missing_in_order(&reading.lines, &got_lines, " (kept in git's form)"));
+	if problems.is_empty() { Ok(()) } else { Err(problems) }
+}
+
+/// For one file holding both outputs: the reference's lines that a rule matches are its messages, compared by code as
+/// [`same_stderr`] does; the rest (standard output, and `=` and `~` lines) must be among gowonow's uncoded lines, in
+/// order. A usage block takes every line after its start, standard output too.
+pub fn same_merged(git: &str, ours: &str) -> Result<(), String> {
+	same_merged_by(rules(), git, ours)
+}
+
+/// As [`same_merged`], by `rules`.
+fn same_merged_by(rules: &[Rule], git: &str, ours: &str) -> Result<(), String> {
+	let reading = read(rules, git, Unruled::Output);
+	let got_codes: Vec<&str> = ours.lines().filter_map(code_of).collect();
+	let got_lines: Vec<&str> = ours.lines().filter(|l| code_of(l).is_none()).collect();
+	let mut problems = same_codes(reading.codes, got_codes).err().unwrap_or_default();
+	problems.extend(missing_in_order(&reading.lines, &got_lines, ""));
+	if problems.is_empty() { Ok(()) } else { Err(problems) }
+}
+
+/// Whether two runs, (status, stdout, stderr), agree: the status and standard output exactly, standard error by code.
+pub fn same_run(git: &(i32, String, String), ours: &(i32, String, String)) -> Result<(), String> {
+	let mut problems = String::new();
+	if git.0 != ours.0 {
+		problems.push_str(&format!("exit status: git {}, gowonow {}\n", git.0, ours.0));
+	}
+	if git.1 != ours.1 {
+		problems.push_str("standard output differs\n");
+	}
+	if let Err(e) = same_stderr(&git.2, &ours.2) {
+		problems.push_str(&e);
+	}
+	if problems.is_empty() { Ok(()) } else { Err(problems) }
+}
+
+/// Whether `text` holds a coded message of gowonow's.
+pub fn has_code(text: &str) -> bool {
+	text.lines().any(|l| code_of(l).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn patterns_match_whole_lines() {
+		let rules = parse("E001xx\tfatal: not a git repository*\n=\tTo *\n-\thint: *\nE00002\ta \\* b*c\n").expect("a good map");
+		let find = |line: &str| rules.iter().find(|r| matches(&r.pieces, line)).map(|r| r.target.clone());
+		assert_eq!(find("fatal: not a git repository (or any of the parent directories): .git"), Some(Target::Code("E001xx".into())));
+		assert_eq!(find("To <ROOT>/r.git"), Some(Target::Same));
+		assert_eq!(find("hint: x"), Some(Target::Skip));
+		assert_eq!(find("a * b and c"), Some(Target::Code("E00002".into())));
+		assert_eq!(find("a x b c"), None);
+		assert_eq!(find("error: something else"), None);
+		assert!(parse("E123\tx\n").is_err());
+	}
+
+	#[test]
+	fn codes_are_read_from_our_lines() {
+		assert_eq!(code_of("error[E00123]: no such thing"), Some("E00123"));
+		assert_eq!(code_of("  fatal[E00001]: x"), Some("E00001"));
+		assert_eq!(code_of("error: [E00123]: x"), None);
+		assert_eq!(code_of("error[E0123]: x"), None);
+		assert_eq!(code_of("warning[W00309]: no template"), Some("W00309"));
+		assert_eq!(code_of("warning [W00309]: x"), None);
+		assert_eq!(code_of("error[X00123]: x"), None);
+		assert!(code_fits("E001xx", "E00123"));
+		assert!(!code_fits("E001xx", "E00223"));
+		assert!(code_fits("W003xx", "W00309"));
+		assert!(!code_fits("E00309", "W00309"), "the letter is part of the code");
+		assert!(code_fits("?00309", "W00309") && code_fits("?00309", "E00309"), "`?` takes either letter");
+		assert!(!code_fits("?00309", "E00310"));
+		assert!(parse("?05820\terror: commit-graph file is too small\n").is_ok());
+		assert!(parse("W00309\twarning: templates not found in *\n").is_ok());
+	}
+
+	#[test]
+	fn the_empty_map_reports_every_line_unmapped() {
+		assert!(same_stderr("", "").is_ok());
+		assert!(same_stderr("", "error[E00001]: x\n").is_err());
+		let said = same_stderr("fatal: bad\n", "error[E00001]: x\n").expect_err("no rule yet");
+		assert!(said.contains("unmapped message"), "{said}");
+	}
+
+	#[test]
+	fn partly_compared_lines() {
+		let rules = parse("~\t\tTotal {*} (delta *), reused * (delta *), pack-reused * (from *)\nE00001\tfatal: *\n=\tdone\n").expect("a good map");
+		let total = &rules[0];
+		assert_eq!(total.target, Target::Like);
+		assert_eq!(total.compared, [true, false, false, false, false, false]);
+		let git = "\tTotal 12 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)";
+		assert_eq!(compared_runs(total, git), Some(vec!["12"]));
+		let want = Wanted::Like(git, total, compared_runs(total, git).expect("it matches"));
+		assert!(want.found_in("\tTotal 12 (delta 5), reused 1 (delta 1), pack-reused 0 (from 0)"));
+		assert!(!want.found_in("\tTotal 13 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)"));
+		assert!(!want.found_in("Total 12"));
+		// A `{` not opening `{*}` is literal, and `{\*}` is a literal `{*}`.
+		let rules = parse("~\ta {b} {\\*} {*}\n").expect("a good map");
+		assert_eq!(rules[0].compared, [true]);
+		assert_eq!(compared_runs(&rules[0], "a {b} {*} x y"), Some(vec!["x y"]));
+		// In order with `=` lines.
+		let order = [Wanted::Line("done"), Wanted::Like(git, total, vec!["12"])];
+		assert!(missing_in_order(&order, &["x", "done", "\tTotal 12 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)"], "").is_none());
+		let said = missing_in_order(&order, &["\tTotal 12 (delta 0), reused 0 (delta 0), pack-reused 0 (from 0)", "done"], "");
+		assert!(said.is_some_and(|s| s.contains("[\"12\"]")));
+	}
+
+	#[test]
+	fn repeated_codes_count_once() {
+		assert!(same_codes(vec!["E05051", "E05051", "E05051", "E05612"], vec!["E05051", "E05612"]).is_ok());
+		assert!(same_codes(vec!["E05051", "E05612"], vec!["E05051", "E05051", "E05612", "E05612"]).is_ok());
+		assert!(same_codes(vec!["E050xx", "E050xx"], vec!["E05051"]).is_ok());
+		assert!(same_codes(vec!["E05051", "E05612", "E05051"], vec!["E05051", "E05612"]).is_err(), "only repeats side by side");
+		assert!(same_codes(vec!["E05051"], vec!["E05051", "E05612"]).is_err());
+	}
+
+	#[test]
+	fn usage_alone_is_e00007() {
+		let rules = parse("E00001\terror: unknown option `*'\n-\thint: *\nU\tusage: *\n").expect("a good map");
+		let usage = "usage: git thing [<options>]\n\n    -q, --quiet    be quiet\n";
+		assert!(same_stderr_by(&rules, usage, "error[E00007]: bad usage\nusage: gowonow thing\n").is_ok());
+		assert!(same_stderr_by(&rules, &format!("hint: x\n{usage}"), "error[E00007]: bad usage\n").is_ok(), "an uncoded line before it doesn't count");
+		let said = same_stderr_by(&rules, usage, "usage: gowonow thing\n").expect_err("no E00007");
+		assert!(said.contains("codes differ"), "{said}");
+		// The lines after its start are taken by the block, whatever they are; standard output too, in one file.
+		assert!(same_merged_by(&rules, &format!("{usage}not compared\n"), "error[E00007]: bad usage\n").is_ok());
+	}
+
+	#[test]
+	fn usage_after_a_coded_line_is_not_compared() {
+		let rules = parse("E00001\terror: unknown option `*'\nU\tusage: *\n").expect("a good map");
+		let git = "error: unknown option `x'\nusage: git thing [<options>]\n\n    -q, --quiet    be quiet\n";
+		assert!(same_stderr_by(&rules, git, "error[E00001]: no option --x\nusage: gowonow thing\n").is_ok());
+		let said = same_stderr_by(&rules, git, "error[E00001]: no option --x\nerror[E00007]: bad usage\n").expect_err("one code too many");
+		assert!(said.contains("codes differ"), "{said}");
+		assert!(same_merged_by(&rules, git, "error[E00001]: no option --x\n").is_ok());
+	}
+
+	#[test]
+	fn a_rule_over_two_lines_takes_both() {
+		let map = "E06202\terror: invalid color value: *\n+\tfatal: unable to parse --pretty format\nE04018\terror: invalid color value: *\nE00128\tfatal: *\n";
+		let rules = parse(map).expect("a good map");
+		assert_eq!(rules[0].more.len(), 1);
+		let both = "error: invalid color value: x\nfatal: unable to parse --pretty format\n";
+		assert!(same_stderr_by(&rules, both, "error[E06202]: no color x\n").is_ok());
+		// Followed by anything else, the first line falls through to the next rule.
+		let other = "error: invalid color value: x\nfatal: something else\n";
+		assert!(same_stderr_by(&rules, other, "error[E04018]: no color x\nerror[E00128]: x\n").is_ok());
+		// And so it does at the end.
+		assert!(same_stderr_by(&rules, "error: invalid color value: x\n", "error[E04018]: no color x\n").is_ok());
+		let said = same_stderr_by(&rules, both, "error[E04018]: no color x\nerror[E00128]: x\n").expect_err("one message, not two");
+		assert!(said.contains("[\"E06202\"]"), "{said}");
+		// A `-` rule over two lines skips both.
+		let rules = parse("-\thint: a\n+\thint: b\nE00001\t*\n").expect("a good map");
+		assert!(same_stderr_by(&rules, "hint: a\nhint: b\n", "").is_ok());
+		assert!(same_stderr_by(&rules, "hint: a\nhint: c\n", "error[E00001]: x\n").is_ok());
+	}
+
+	#[test]
+	fn bad_continuations_are_map_errors() {
+		assert!(parse("+\tx\n").is_err(), "nothing above");
+		assert!(parse("# a comment\n+\tx\n").is_err(), "a comment is no rule");
+		for target in ["=", "~", "U"] {
+			assert!(parse(&format!("{target}\ta\n+\tb\n")).is_err(), "{target} can't go on");
+		}
+		assert!(parse("E00001\ta\n+\tb\n+\tc\nW001xx\td\n+\te\n-\tf\n+\tg\n").is_ok());
+		assert!(parse("Q\tx\n").is_err());
+	}
+}

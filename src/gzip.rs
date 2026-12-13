@@ -97,6 +97,13 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn level_zero_stores_inside_the_wrapper() {
+		let data: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+		// Three stored blocks of 5 header bytes each, a 10-byte header, and the CRC-32 and length.
+		assert_eq!(compress(&data, Level::new(0).unwrap()).len(), data.len() + 3 * 5 + 10 + 8);
+	}
+
+	#[test]
 	fn round_trips() {
 		for level in crate::deflate::every_level() {
 			for data in [&b""[..], b"x", &b"hello ".repeat(5000)] {

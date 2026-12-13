@@ -16,7 +16,7 @@ Compression takes a `Level` on the 0 to 9 scale git's `core.compression` uses, o
 `Level::DEFAULT` (git's −1). `Level::new` refuses anything else. Level 0 stores the data
 uncompressed; 1 is the quickest and 9 the smallest. What each level does (how far it
 searches for repeats, and when it holds a match back to look for a longer one) was chosen
-by this crate's own benchmark over a fixed corpus, against git's sizes and speed. The zlib
+by this crate's own benchmark over a fixed corpus, against git's sizes and speed (see Levels). The zlib
 header's FLEVEL and the gzip header's XFL say the level by RFC 1950's and RFC 1952's
 meanings. The same data at the same level always compresses to the same bytes.
 
@@ -31,6 +31,36 @@ use black_zlib::{Level, gzip};
 let packed = gzip::compress(b"hello hello hello", Level::DEFAULT);
 assert_eq!(gzip::decompress(&packed, 1 << 20)?, b"hello hello hello");
 ```
+
+## Levels
+
+Each level's settings were chosen by `src/benchmark.rs` (`cargo test --release --lib benchmark
+-- --ignored --nocapture --test-threads 1`). It compresses a fixed corpus as git's loose
+objects (source code and prose of our own and a small executable, committed under
+`bench/corpus`, and generated JSON, CSV, a PNG, zeros, random bytes and a 6 MiB log:
+113 files, 12,241,581 bytes), and compares the total size and the time to compress and
+write the objects with the reference git's (`core.looseCompression=N hash-object -w`, less
+the same without `-w`). For each level it takes, of the settings no bigger than the level
+below's, the smallest within 5 % of git's size (levels 1 to 3) or 3 % (4 to 9) that is
+quicker than git. The default is level 6, the knee of size against time.
+
+Measured 2026-12-13 on an AMD Ryzen 9 9900X under WSL2 (Linux 6.18), against git 2.47.3;
+each time the least of five runs:
+
+| Level | git bytes | our bytes | ours / git | git MB/s | our MB/s | ours / git |
+|---|---|---|---|---|---|---|
+| 0 | 12244494 | 12243674 | 1.000 | 383.4 | 1074.5 | 2.80 |
+| 1 | 4571959 | 4483621 | 0.981 | 132.8 | 144.4 | 1.09 |
+| 2 | 4429622 | 4405816 | 0.995 | 125.4 | 135.7 | 1.08 |
+| 3 | 4332163 | 4292754 | 0.991 | 104.4 | 118.8 | 1.14 |
+| 4 | 4222076 | 4259419 | 1.009 | 98.2 | 108.8 | 1.11 |
+| 5 | 4070603 | 4167690 | 1.024 | 77.9 | 88.7 | 1.14 |
+| 6 | 4031002 | 4110614 | 1.020 | 63.6 | 76.4 | 1.20 |
+| 7 | 3982849 | 4069291 | 1.022 | 52.0 | 61.0 | 1.17 |
+| 8 | 3969883 | 4038886 | 1.017 | 35.5 | 41.6 | 1.17 |
+| 9 | 3969540 | 4038886 | 1.017 | 34.4 | 41.6 | 1.21 |
+
+Levels 8 and 9 have the same settings: nothing deeper stayed quicker than git at level 9.
 
 ## Tests
 
