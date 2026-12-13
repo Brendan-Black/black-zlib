@@ -1,0 +1,185 @@
+//! Binary patches compared by what they make, not by their bytes: a `GIT binary patch` hunk is base-85 text of zlib
+//! data, a whole file (`literal`) or a delta against the file before (`delta`), and neither the compression nor the
+//! delta needs to be git's. Each hunk is replaced by what applying it gives: its size and checksum (not
+//! whether it was a literal or a delta).
+#![allow(dead_code)]
+
+use super::deflate;
+
+const ALPHABET: &[u8; 85] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+/// One line of a hunk's data: its length letter, then base 85, five characters to four bytes.
+fn decode_line(line: &str) -> Option<Vec<u8>> {
+	let bytes = line.as_bytes();
+	let len = match *bytes.first()? {
+		c @ b'A'..=b'Z' => usize::from(c - b'A') + 1,
+		c @ b'a'..=b'z' => usize::from(c - b'a') + 27,
+		_ => return None,
+	};
+	let mut out = Vec::new();
+	for group in bytes[1..].chunks(5) {
+		if group.len() != 5 {
+			return None;
+		}
+		let mut value: u64 = 0;
+		for &c in group {
+			value = value * 85 + u64::try_from(ALPHABET.iter().position(|&a| a == c)?).ok()?;
+		}
+		out.extend_from_slice(&u32::try_from(value).ok()?.to_be_bytes());
+	}
+	(out.len() >= len).then(|| out[..len].to_vec())
+}
+
+fn varint(data: &[u8], at: &mut usize) -> Option<usize> {
+	let (mut value, mut shift) = (0usize, 0);
+	loop {
+		let byte = *data.get(*at)?;
+		*at += 1;
+		value |= usize::from(byte & 0x7f) << shift;
+		shift += 7;
+		if byte & 0x80 == 0 {
+			return Some(value);
+		}
+	}
+}
+
+/// `delta` applied to `base`: sizes, then copies from the base and inserts of new bytes.
+fn apply_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+	let mut at = 0;
+	if varint(delta, &mut at)? != base.len() {
+		return None;
+	}
+	let size = varint(delta, &mut at)?;
+	let mut out = Vec::with_capacity(size);
+	while at < delta.len() {
+		let op = delta[at];
+		at += 1;
+		if op & 0x80 != 0 {
+			let mut field = |bits: std::ops::Range<u8>| -> Option<usize> {
+				let mut value = 0;
+				for (i, bit) in bits.enumerate() {
+					if op & (1 << bit) != 0 {
+						value |= usize::from(*delta.get(at)?) << (8 * i);
+						at += 1;
+					}
+				}
+				Some(value)
+			};
+			let offset = field(0..4)?;
+			let len = match field(4..7)? {
+				0 => 0x10000,
+				n => n,
+			};
+			out.extend_from_slice(base.get(offset..offset.checked_add(len)?)?);
+		} else if op != 0 {
+			let len = usize::from(op);
+			out.extend_from_slice(delta.get(at..at + len)?);
+			at += len;
+		} else {
+			return None;
+		}
+	}
+	(out.len() == size).then_some(out)
+}
+
+/// `text` with each binary patch's hunks replaced by what they make. `blob` gives the contents of a blob by its
+/// (abbreviated) ID, for deltas: the forward hunk's base is the `index` line's first ID, the reverse hunk's its second.
+/// A hunk that can't be read or applied is left as it is.
+pub fn normalize(text: &str, blob: impl Fn(&str) -> Option<Vec<u8>>) -> String {
+	if !text.contains("GIT binary patch\n") {
+		return text.to_owned();
+	}
+	let lines: Vec<&str> = text.split_inclusive('\n').collect();
+	let mut out = String::with_capacity(text.len());
+	let mut ids: Option<(String, String)> = None;
+	let mut i = 0;
+	while i < lines.len() {
+		let line = lines[i];
+		if let Some(rest) = line.strip_prefix("index ") {
+			let range = rest.split_whitespace().next().unwrap_or("");
+			ids = range.split_once("..").map(|(a, b)| (a.to_owned(), b.to_owned()));
+		}
+		out.push_str(line);
+		i += 1;
+		if line != "GIT binary patch\n" {
+			continue;
+		}
+		for base in [ids.as_ref().map(|(a, _)| a.clone()), ids.as_ref().map(|(_, b)| b.clone())] {
+			let Some(header) = lines.get(i) else { break };
+			let (kind, size) = match header.trim_end().split_once(' ') {
+				Some((kind @ ("literal" | "delta"), size)) => (kind, size),
+				_ => break,
+			};
+			let end = lines[i + 1..].iter().position(|l| l.trim_end().is_empty()).map_or(lines.len(), |p| i + 1 + p);
+			let made = (|| {
+				let mut data = Vec::new();
+				for l in &lines[i + 1..end] {
+					data.extend(decode_line(l.trim_end())?);
+				}
+				let data = deflate::zlib_decompress(&data, 1 << 30).ok()?;
+				if data.len().to_string() != size {
+					return None;
+				}
+				if kind == "literal" { Some(data) } else { apply_delta(&blob(base.as_deref()?)?, &data) }
+			})();
+			match made {
+				Some(made) => {
+					out.push_str(&format!("(a hunk making {} bytes, crc {:08x})\n", made.len(), deflate::crc32(&made)));
+					i = end;
+				}
+				None => {
+					for l in &lines[i..end] {
+						out.push_str(l);
+					}
+					i = end;
+				}
+			}
+			// The blank line after the hunk.
+			if let Some(blank) = lines.get(i) {
+				out.push_str(blank);
+				i += 1;
+			}
+		}
+	}
+	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn literal_hunks_become_what_they_make() {
+		// "hello\n" stored, as base 85: whatever the compression, the same file.
+		let data = deflate::zlib_stored(b"hello\n");
+		let mut encoded = String::new();
+		for chunk in data.chunks(52) {
+			let len = chunk.len();
+			encoded.push(char::from(if len <= 26 { b'A' + u8::try_from(len - 1).expect("small") } else { b'a' + u8::try_from(len - 27).expect("small") }));
+			for group in chunk.chunks(4) {
+				let mut word = [0u8; 4];
+				word[..group.len()].copy_from_slice(group);
+				let mut value = u32::from_be_bytes(word);
+				let mut five = [0u8; 5];
+				for c in five.iter_mut().rev() {
+					*c = ALPHABET[usize::try_from(value % 85).expect("small")];
+					value /= 85;
+				}
+				encoded.push_str(std::str::from_utf8(&five).expect("ASCII"));
+			}
+			encoded.push('\n');
+		}
+		let patch = format!("index 0000000..ce01362\nGIT binary patch\nliteral 6\n{encoded}\nliteral 0\nHcmV?d00001\n\n");
+		let made = normalize(&patch, |_| None);
+		assert!(made.contains(&format!("(a hunk making 6 bytes, crc {:08x})", deflate::crc32(b"hello\n"))), "{made}");
+		assert!(made.contains("(a hunk making 0 bytes"), "{made}");
+	}
+
+	#[test]
+	fn deltas_apply() {
+		// Copy "hello" from the base, then insert "!\n".
+		let delta = [7, 7, 0x90, 5, 2, b'!', b'\n'];
+		assert_eq!(apply_delta(b"hello\n\n", &delta), Some(b"hello!\n".to_vec()));
+		assert_eq!(apply_delta(b"short", &delta), None);
+	}
+}

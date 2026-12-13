@@ -1,0 +1,74 @@
+//! The git the tests compare gowonow with (the oracle): `GOWONOW_ORACLE`, the path of its `git`; else the pinned
+//! build of git 2.47.3 at `$HOME/.local/opt/git-2.47.3/bin/git`, if it's there; else `git` on `PATH`.
+//!
+//! What the tests run is given a `PATH` with the oracle's directory first ([`path`]), so a hook, a script or a server
+//! that runs `git` runs the oracle too, as it ran the system's git when that was the one on `PATH`.
+#![allow(dead_code)]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The variable that names the oracle.
+pub const VAR: &str = "GOWONOW_ORACLE";
+/// Where the pinned build is, under `$HOME`.
+pub const PINNED: &str = ".local/opt/git-2.47.3/bin/git";
+
+/// The oracle's `git`: a path, or `git` where it's left to `PATH`.
+pub fn git() -> &'static str {
+	static GIT: OnceLock<String> = OnceLock::new();
+	GIT.get_or_init(|| {
+		if let Some(set) = std::env::var_os(VAR).filter(|v| !v.is_empty()) {
+			let set = PathBuf::from(set);
+			assert!(set.is_file(), "{VAR} is {}, which isn't there", set.display());
+			return std::path::absolute(&set).expect("an absolute path").to_string_lossy().into_owned();
+		}
+		let pinned = std::env::var_os("HOME").map(|home| Path::new(&home).join(PINNED));
+		match pinned.filter(|p| p.is_file()) {
+			Some(pinned) => pinned.to_string_lossy().into_owned(),
+			None => "git".to_owned(),
+		}
+	})
+}
+
+/// Whether there's an oracle to compare with.
+pub fn found() -> bool {
+	static FOUND: OnceLock<bool> = OnceLock::new();
+	*FOUND.get_or_init(|| std::process::Command::new(git()).arg("--version").env("PATH", path()).output().is_ok_and(|o| o.status.success()))
+}
+
+/// The directory of the oracle's `git`, if it was named by a path.
+pub fn dir() -> Option<&'static Path> {
+	Some(Path::new(git()).parent()?).filter(|d| !d.as_os_str().is_empty())
+}
+
+/// This process's `PATH`, with the oracle's directory first.
+pub fn path() -> OsString {
+	path_before(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// `rest` (a `PATH`), with the oracle's directory first.
+pub fn path_before(rest: &std::ffi::OsStr) -> OsString {
+	match dir() {
+		Some(dir) => {
+			let mut path = dir.as_os_str().to_owned();
+			if !rest.is_empty() {
+				path.push(":");
+				path.push(rest);
+			}
+			path
+		}
+		None => rest.to_owned(),
+	}
+}
+
+/// [`path`] as text, for a `PATH` written in a step's environment.
+pub fn path_text() -> &'static str {
+	static TEXT: OnceLock<String> = OnceLock::new();
+	TEXT.get_or_init(|| path().to_string_lossy().into_owned())
+}
+
+/// `rest` (a `PATH`, as text) with the oracle's directory first.
+pub fn path_text_before(rest: &str) -> &'static str {
+	Box::leak(path_before(std::ffi::OsStr::new(rest)).to_string_lossy().into_owned().into_boxed_str())
+}

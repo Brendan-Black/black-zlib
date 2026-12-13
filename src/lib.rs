@@ -18,6 +18,8 @@
 //! # Ok::<(), black_zlib::Error>(())
 //! ```
 
+#[cfg(test)]
+mod benchmark;
 mod bits;
 pub mod checksum;
 pub mod deflate;

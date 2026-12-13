@@ -28,7 +28,8 @@ enum Choice {
 	Number(u8),
 }
 
-/// The level [`Level::DEFAULT`] compresses as.
+/// The level [`Level::DEFAULT`] compresses as: the knee of size against time over levels 1
+/// to 9 in `src/benchmark.rs`.
 const DEFAULT_NUMBER: u8 = 6;
 
 impl Level {
@@ -53,23 +54,11 @@ impl Level {
 		}
 	}
 
-	/// True when the data is to be stored as is, with no search at all.
-	fn stored(self) -> bool {
-		self.number() == 0
-	}
-
-	fn search(self) -> Search {
-		let p = |depth, defer_limit, stop_length| Search { depth, defer_limit, stop_length };
+	/// How this level searches for repeats; `None` for level 0, which stores the data.
+	fn search(self) -> Option<Search> {
 		match self.number() {
-			0 | 1 => p(4, None, 8),
-			2 => p(8, None, 16),
-			3 => p(32, None, 32),
-			4 => p(16, Some(4), 16),
-			5 => p(32, Some(16), 32),
-			6 => p(128, Some(16), 128),
-			7 => p(256, Some(32), 128),
-			8 => p(1024, Some(128), LONGEST_MATCH),
-			_ => p(4096, Some(LONGEST_MATCH), LONGEST_MATCH),
+			0 => None,
+			n => Some(LEVELS[usize::from(n) - 1]),
 		}
 	}
 
@@ -97,17 +86,44 @@ impl Level {
 }
 
 /// How the matcher searches at one level.
-#[derive(Clone, Copy)]
-struct Search {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Search {
 	/// The search depth: how many earlier positions with the same starting bytes are
 	/// examined for each position.
-	depth: usize,
+	pub(crate) depth: usize,
 	/// The defer limit: a match shorter than this is held back by one byte, in case the next
 	/// position starts a longer one. `None` never defers.
-	defer_limit: Option<usize>,
+	pub(crate) defer_limit: Option<usize>,
 	/// The stop length: a match this long ends the search early.
-	stop_length: usize,
+	pub(crate) stop_length: usize,
+	/// The index limit: the positions inside a match longer than this aren't added to the
+	/// hash chains, which saves time on long repeats and costs a little size.
+	pub(crate) index_limit: usize,
 }
+
+/// Levels 1 to 9, as `src/benchmark.rs` chose them on 2026-12-13 (the README has its
+/// results): for each level, of the settings no bigger than the level below's, the smallest
+/// within the size target that beats the reference git's time at that level.
+pub(crate) const LEVELS: [Search; 9] = {
+	const ALL: usize = LONGEST_MATCH;
+	const fn greedy(depth: usize, stop_length: usize, index_limit: usize) -> Search {
+		Search { depth, defer_limit: None, stop_length, index_limit }
+	}
+	const fn deferring(depth: usize, defer_limit: usize, stop_length: usize) -> Search {
+		Search { depth, defer_limit: Some(defer_limit), stop_length, index_limit: ALL }
+	}
+	[
+		greedy(4, 16, 8),
+		greedy(8, 16, 8),
+		greedy(12, 16, ALL),
+		greedy(16, 128, ALL),
+		deferring(12, 16, 128),
+		deferring(16, ALL, ALL),
+		deferring(32, ALL, ALL),
+		deferring(128, ALL, ALL),
+		deferring(128, ALL, ALL),
+	]
+};
 
 // ---------- the format's tables ----------
 
@@ -148,41 +164,60 @@ struct Symbol {
 	dist: u16,
 }
 
+impl Symbol {
+	fn literal(byte: u8) -> Symbol {
+		Symbol { len: byte.into(), dist: 0 }
+	}
+}
+
 /// Symbols per block. Each block gets its own Huffman codes, so smaller blocks adapt to
 /// changing data, at the cost of more headers.
 const BLOCK_SYMBOLS: usize = 1 << 15;
 
 /// Compress `data` into raw deflate data, with no zlib wrapper.
 pub fn deflate(data: &[u8], level: Level) -> Vec<u8> {
-	let mut w = BitWriter::default();
-	if level.stored() {
-		write_stored(&mut w, data, true);
-		return w.finish();
+	match level.search() {
+		None => {
+			let mut w = BitWriter::default();
+			write_stored(&mut w, data, true);
+			w.finish()
+		}
+		Some(search) => deflate_with(data, search),
 	}
-	let mut m = Matcher::new(data, level);
-	let mut syms = Vec::with_capacity(BLOCK_SYMBOLS);
+}
+
+/// Compress `data` by searching for repeats as `search` says.
+pub(crate) fn deflate_with(data: &[u8], search: Search) -> Vec<u8> {
+	let mut w = BitWriter::default();
+	let mut m = Matcher::new(data, search);
+	let mut syms = Vec::with_capacity(BLOCK_SYMBOLS.min(data.len() + 1));
 	let mut block_start = 0;
 	let mut i = 0;
-	let defer_limit = level.search().defer_limit;
+	// The match found at `i` one step early, while deciding whether to defer.
+	let mut found_ahead = None;
 	while i < data.len() {
-		let (len, dist) = m.find(i);
+		let (len, dist) = found_ahead.take().unwrap_or_else(|| m.find(i));
 		m.insert(i);
-		if len >= SHORTEST_MATCH {
+		if len < SHORTEST_MATCH {
+			syms.push(Symbol::literal(data[i]));
+			i += 1;
+		} else {
 			// Deferring: if the next position starts a longer match, take this byte as a
 			// literal instead.
-			if defer_limit.is_some_and(|limit| len < limit) && i + 1 < data.len() && m.find(i + 1).0 > len {
-				syms.push(Symbol { len: data[i] as u16, dist: 0 });
+			let ahead = if search.defer_limit.is_some_and(|limit| len < limit) { Some(m.find(i + 1)) } else { None };
+			if let Some(ahead) = ahead.filter(|a| a.0 > len) {
+				syms.push(Symbol::literal(data[i]));
 				i += 1;
+				found_ahead = Some(ahead);
 			} else {
 				syms.push(Symbol { len: len as u16, dist: dist as u16 });
-				for k in i + 1..i + len {
-					m.insert(k);
+				if len <= search.index_limit {
+					for k in i + 1..i + len {
+						m.insert(k);
+					}
 				}
 				i += len;
 			}
-		} else {
-			syms.push(Symbol { len: data[i] as u16, dist: 0 });
-			i += 1;
 		}
 		if syms.len() >= BLOCK_SYMBOLS {
 			write_block(&mut w, &syms, &data[block_start..i], i == data.len());
@@ -196,36 +231,43 @@ pub fn deflate(data: &[u8], level: Level) -> Vec<u8> {
 	w.finish()
 }
 
-const BUCKET_BITS: u32 = 15;
-const NONE: usize = usize::MAX;
+/// The hash table's size, as a power of two: big enough that positions rarely share a
+/// bucket by chance, and no bigger than the input needs.
+const MAX_BUCKET_BITS: u32 = 15;
+const MIN_BUCKET_BITS: u32 = 8;
 
 /// Finds earlier occurrences of the bytes at a position, through chains of positions that
-/// share a hash of their first three bytes.
+/// share a hash of their first three bytes. Positions are stored plus one, so that 0 (the
+/// value a new table starts with) means none.
 struct Matcher<'a> {
 	data: &'a [u8],
+	/// By hash: the latest position with it.
 	latest: Vec<usize>,
+	/// By position modulo the window: the position before it with the same hash.
 	earlier: Vec<usize>,
-	depth: usize,
-	stop_length: usize,
+	bucket_bits: u32,
+	search: Search,
 }
 
 impl<'a> Matcher<'a> {
-	fn new(data: &'a [u8], level: Level) -> Self {
-		let Search { depth, stop_length, .. } = level.search();
-		Matcher { data, latest: vec![NONE; 1 << BUCKET_BITS], earlier: vec![NONE; MAX_DISTANCE], depth, stop_length }
+	fn new(data: &'a [u8], search: Search) -> Self {
+		let bucket_bits = (usize::BITS - data.len().leading_zeros()).clamp(MIN_BUCKET_BITS, MAX_BUCKET_BITS);
+		let window = MAX_DISTANCE.min(data.len().next_power_of_two());
+		Matcher { data, latest: vec![0; 1 << bucket_bits], earlier: vec![0; window], bucket_bits, search }
 	}
 
 	fn hash(&self, i: usize) -> usize {
 		let d = self.data;
 		let v = (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32;
-		(v.wrapping_mul(0x9E37_79B1) >> (32 - BUCKET_BITS)) as usize
+		(v.wrapping_mul(0x9E37_79B1) >> (32 - self.bucket_bits)) as usize
 	}
 
 	fn insert(&mut self, i: usize) {
 		if i + SHORTEST_MATCH <= self.data.len() {
 			let h = self.hash(i);
-			self.earlier[i % MAX_DISTANCE] = self.latest[h];
-			self.latest[h] = i;
+			let slot = i & (self.earlier.len() - 1);
+			self.earlier[slot] = self.latest[h];
+			self.latest[h] = i + 1;
 		}
 	}
 
@@ -236,38 +278,97 @@ impl<'a> Matcher<'a> {
 			return (0, 0);
 		}
 		let max_len = LONGEST_MATCH.min(d.len() - i);
+		let stop = self.search.stop_length.min(max_len);
 		let (mut best_len, mut best_dist) = (0, 0);
-		let mut cand = self.latest[self.hash(i)];
-		let mut tries = self.depth;
-		while cand != NONE && cand < i && i - cand <= MAX_DISTANCE && tries > 0 {
+		let mut next = self.latest[self.hash(i)];
+		let mut tries = self.search.depth;
+		while next != 0 && tries > 0 {
+			let cand = next - 1;
+			if cand >= i || i - cand > MAX_DISTANCE {
+				break;
+			}
 			tries -= 1;
 			// Only a candidate that beats the best so far is worth comparing in full.
-			if d[cand + best_len.min(max_len - 1)] == d[i + best_len.min(max_len - 1)] {
-				let len = d[cand..cand + max_len].iter().zip(&d[i..i + max_len]).take_while(|(a, b)| a == b).count();
+			let probe = best_len.min(max_len - 1);
+			if d[cand + probe] == d[i + probe] {
+				let len = common_length(&d[cand..], &d[i..], max_len);
 				if len > best_len {
 					(best_len, best_dist) = (len, i - cand);
-					if len >= self.stop_length.min(max_len) {
+					if len >= stop {
 						break;
 					}
 				}
 			}
-			let next = self.earlier[cand % MAX_DISTANCE];
+			next = self.earlier[cand & (self.earlier.len() - 1)];
 			// A slot overwritten by a newer position ends the chain.
-			if next == NONE || next >= cand {
+			if next > cand {
 				break;
 			}
-			cand = next;
 		}
 		if best_len >= SHORTEST_MATCH { (best_len, best_dist) } else { (0, 0) }
 	}
 }
 
+/// How many of the first `max` bytes of `a` and `b` are the same, compared a word at a time.
+#[inline]
+fn common_length(a: &[u8], b: &[u8], max: usize) -> usize {
+	let mut n = 0;
+	while n + 8 <= max {
+		let x = u64::from_le_bytes(a[n..n + 8].try_into().expect("8 bytes")) ^ u64::from_le_bytes(b[n..n + 8].try_into().expect("8 bytes"));
+		if x != 0 {
+			return n + (x.trailing_zeros() / 8) as usize;
+		}
+		n += 8;
+	}
+	while n < max && a[n] == b[n] {
+		n += 1;
+	}
+	n
+}
+
+/// Each match length's length code, less 257.
+static LENGTH_CODES: [u8; LONGEST_MATCH + 1] = {
+	let mut t = [0u8; LONGEST_MATCH + 1];
+	let mut code = 0;
+	while code < LENGTH_FIRST.len() {
+		let end = if code + 1 < LENGTH_FIRST.len() { LENGTH_FIRST[code + 1] as usize } else { LONGEST_MATCH + 1 };
+		let mut len = LENGTH_FIRST[code] as usize;
+		while len < end {
+			t[len] = code as u8;
+			len += 1;
+		}
+		code += 1;
+	}
+	t
+};
+
+/// Distance codes: for distances 1 to 256 by distance − 1, and beyond by (distance − 1) / 128.
+static DISTANCE_CODES: [u8; 512] = {
+	let mut t = [0u8; 512];
+	let mut code = 0;
+	while code < DISTANCE_FIRST.len() {
+		let first = DISTANCE_FIRST[code] as usize;
+		let end = if code + 1 < DISTANCE_FIRST.len() { DISTANCE_FIRST[code + 1] as usize } else { MAX_DISTANCE + 1 };
+		let mut d = first;
+		while d < end {
+			if d <= 256 {
+				t[d - 1] = code as u8;
+			} else {
+				t[256 + ((d - 1) >> 7)] = code as u8;
+			}
+			d += 1;
+		}
+		code += 1;
+	}
+	t
+};
+
 fn len_code(len: usize) -> usize {
-	LENGTH_FIRST.partition_point(|&b| b as usize <= len) - 1
+	LENGTH_CODES[len] as usize
 }
 
 fn dist_code(dist: usize) -> usize {
-	DISTANCE_FIRST.partition_point(|&b| b as usize <= dist) - 1
+	if dist <= 256 { DISTANCE_CODES[dist - 1] as usize } else { DISTANCE_CODES[256 + ((dist - 1) >> 7)] as usize }
 }
 
 /// Write one block covering `raw` (the input bytes its `syms` encode), whichever way is smallest.
@@ -726,6 +827,35 @@ mod tests {
 	}
 
 	#[test]
+	fn every_level_shrinks_long_runs() {
+		let spaces = vec![b' '; 2_000_000];
+		for n in 1..=9 {
+			let raw = deflate(&spaces, Level::new(n).unwrap());
+			assert!(raw.len() < 100_000, "level {n}: {} bytes", raw.len());
+			assert_eq!(inflate(&raw, spaces.len()).as_deref(), Ok(&spaces[..]), "level {n}");
+		}
+	}
+
+	#[test]
+	fn hostile_input_is_bounded_by_the_search_depth() {
+		// Two bytes alternating, broken every so often: every position's chain is long, and
+		// most candidates fail after a few bytes.
+		let mut data = Vec::with_capacity(1 << 20);
+		let mut r = 99u64;
+		while data.len() < 1 << 20 {
+			r ^= r << 13;
+			r ^= r >> 7;
+			r ^= r << 17;
+			data.extend(std::iter::repeat_n(*b"ab", 1 + (r % 40) as usize).flatten());
+			data.push(b'c');
+		}
+		for level in every_level() {
+			let raw = deflate(&data, level);
+			assert_eq!(inflate(&raw, data.len()).as_deref(), Ok(&data[..]), "{level:?}");
+		}
+	}
+
+	#[test]
 	fn counts_what_it_used() {
 		let mut d = deflate(b"hello hello hello", Level::DEFAULT);
 		let len = d.len();
@@ -779,6 +909,14 @@ mod tests {
 			("short noise", noise(100, 3)),
 			("screen", screenish(300, 200)),
 			("all bytes", (0..=255u8).cycle().take(70_000).collect()),
+			// Around a stored block's limit and the window's.
+			("65,535 noise", noise(65_535, 20)),
+			("65,536 noise", noise(65_536, 21)),
+			("32,768 repeating", (0..32_768u32).map(|i| (i % 251) as u8).collect()),
+			("32,769 repeating", (0..32_769u32).map(|i| (i % 251) as u8).collect()),
+			// A repeat at the greatest distance, and matches of the greatest length.
+			("far repeat", [noise(32_768, 22), noise(300, 22)].concat()),
+			("long matches", [b"x".repeat(10), noise(258, 23), noise(258, 23), noise(258, 23)].concat()),
 		]
 	}
 
