@@ -5,6 +5,9 @@
 //! codes built for that block, with the fixed codes, or stored as is. [`inflate`] reads any
 //! valid deflate data, up to a size limit the caller sets.
 
+use crate::bits::{BitReader, BitWriter};
+use crate::error::Fault;
+use crate::huffman::{CodeKind, Decoder, Shape};
 use crate::{Error, Result};
 
 /// How hard [`deflate`] (and the zlib and gzip `compress` functions) look for repeats.
@@ -105,7 +108,13 @@ fn fixed_lit_lengths() -> [u8; 288] {
 	l
 }
 
-const FIXED_DIST_LENGTHS: [u8; 30] = [5; 30];
+/// Every fixed distance code is 5 bits long.
+const FIXED_DISTANCE_LENGTH: u8 = 5;
+const FIXED_DIST_LENGTHS: [u8; 30] = [FIXED_DISTANCE_LENGTH; 30];
+/// Literal/length symbols that can occur (286 and 287 never do), and distance symbols (30
+/// and 31 never do).
+const LITERAL_SYMBOLS: usize = 286;
+const DISTANCE_SYMBOLS: usize = 30;
 
 // ---------- compression ----------
 
@@ -478,70 +487,9 @@ fn huffman_lengths<const N: usize>(freq: &[u64; N]) -> [u8; N] {
 	lens
 }
 
-/// Canonical Huffman codes for these lengths, bit-reversed, since deflate sends codes
-/// starting from their first bit while the writer packs from the lowest bit.
+/// Each symbol's canonical code, bit-reversed for the writer (see [`Shape::reversed_codes`]).
 fn canonical_codes(lens: &[u8]) -> Vec<u16> {
-	let mut count = [0u16; 16];
-	for &l in lens {
-		count[l as usize] += 1;
-	}
-	count[0] = 0;
-	let mut next = [0u16; 16];
-	let mut code = 0u16;
-	for bits in 1..16 {
-		code = (code + count[bits - 1]) << 1;
-		next[bits] = code;
-	}
-	lens
-		.iter()
-		.map(|&l| {
-			if l == 0 {
-				return 0;
-			}
-			let c = next[l as usize];
-			next[l as usize] += 1;
-			c.reverse_bits() >> (16 - l)
-		})
-		.collect()
-}
-
-/// Packs bits from the lowest bit of each byte up, as deflate does.
-#[derive(Default)]
-struct BitWriter {
-	out: Vec<u8>,
-	acc: u64,
-	n: u32,
-}
-
-impl BitWriter {
-	fn bits(&mut self, value: u32, count: u32) {
-		self.acc |= (value as u64) << self.n;
-		self.n += count;
-		while self.n >= 8 {
-			self.out.push(self.acc as u8);
-			self.acc >>= 8;
-			self.n -= 8;
-		}
-	}
-
-	fn align(&mut self) {
-		if self.n > 0 {
-			self.out.push(self.acc as u8);
-			self.acc = 0;
-			self.n = 0;
-		}
-	}
-
-	/// Whole bytes; the writer must be aligned.
-	fn bytes(&mut self, b: &[u8]) {
-		debug_assert_eq!(self.n, 0);
-		self.out.extend_from_slice(b);
-	}
-
-	fn finish(mut self) -> Vec<u8> {
-		self.align();
-		self.out
-	}
+	Shape::new(lens).reversed_codes(lens)
 }
 
 // ---------- decompression ----------
@@ -555,14 +503,18 @@ pub fn inflate(data: &[u8], max_len: usize) -> Result<Vec<u8>> {
 /// Like [`inflate`], also giving how many input bytes the deflate data took up, so a caller
 /// can find what follows it (as in a git pack, which doesn't record compressed lengths).
 pub fn inflate_counted(data: &[u8], max_len: usize) -> Result<(Vec<u8>, usize)> {
-	inflate_until(data, max_len, usize::MAX)
+	let mut out = Vec::new();
+	let end = inflate_into(data, 0, &mut out, max_len, usize::MAX)?;
+	Ok((out, end))
 }
 
 /// At least the first `want` bytes the deflate data decompresses to (all of them, if there
 /// are fewer), decoding no further than that: enough to read a header at the start of a large
 /// stream without decompressing the rest. Errors past the point where it stops go unnoticed.
 pub fn inflate_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec<u8>> {
-	inflate_until(data, max_len, want).map(|(out, _)| out)
+	let mut out = Vec::new();
+	inflate_into(data, 0, &mut out, max_len, want)?;
+	Ok(out)
 }
 
 /// How much output to make room for at the start: all of it when the limit is the size the
@@ -570,19 +522,21 @@ pub fn inflate_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec<u8
 /// bound.
 const FIRST_RESERVE: usize = 1 << 16;
 
-/// Decompress until the data ends or at least `stop` bytes are out, giving the bytes and how
-/// many input bytes were read.
-fn inflate_until(data: &[u8], max_len: usize, stop: usize) -> Result<(Vec<u8>, usize)> {
-	let mut r = BitReader { data, pos: 0, buf: 0, n: 0 };
-	let mut out = Vec::with_capacity(max_len.min(stop).min(FIRST_RESERVE));
+/// Decompress the deflate data starting at byte `start` of `data`, appending to `out`, until
+/// the final block ends or `out` holds at least `stop` bytes. `out` may never hold more than
+/// `max_len` bytes. Gives the position just past the input read; errors give positions in
+/// `data`.
+pub(crate) fn inflate_into(data: &[u8], start: usize, out: &mut Vec<u8>, max_len: usize, stop: usize) -> Result<usize> {
+	let mut r = BitReader::new(data, start);
+	out.reserve(max_len.min(stop).saturating_sub(out.len()).min(FIRST_RESERVE));
 	loop {
 		let last = r.bits(1)? == 1;
 		match r.bits(2)? {
 			0 => {
 				r.align();
-				let len = r.bytes_u16()?;
-				if r.bytes_u16()? != !len {
-					return Err(Error::corrupt("a stored block's length check doesn't match"));
+				let len = r.u16_le()?;
+				if r.u16_le()? != !len {
+					return Err(Error::corrupt(r.used() - 4, Fault::StoredLengthCheck));
 				}
 				let bytes = r.take(len as usize)?;
 				if out.len() + bytes.len() > max_len {
@@ -592,47 +546,46 @@ fn inflate_until(data: &[u8], max_len: usize, stop: usize) -> Result<(Vec<u8>, u
 			}
 			1 => {
 				let (lit, dist) = fixed_codes();
-				inflate_block(&mut r, &mut out, lit, dist, max_len, stop)?;
+				inflate_block(&mut r, out, lit, dist, max_len, stop)?;
 			}
 			2 => {
 				let (lit, dist) = read_dynamic_codes(&mut r)?;
-				inflate_block(&mut r, &mut out, &lit, &dist, max_len, stop)?;
+				inflate_block(&mut r, out, &lit, &dist, max_len, stop)?;
 			}
-			_ => return Err(Error::corrupt("unknown deflate block type 3")),
+			_ => return Err(Error::corrupt(r.used(), Fault::ReservedBlockType)),
 		}
 		if last || out.len() >= stop {
-			return Ok((out, r.used()));
+			return Ok(r.used());
 		}
 	}
 }
 
-/// The fixed codes, built once.
-fn fixed_codes() -> (&'static Huffman, &'static Huffman) {
-	static FIXED: std::sync::OnceLock<(Huffman, Huffman)> = std::sync::OnceLock::new();
+/// The fixed codes, built once. The distance code has all 32 symbols so that it's complete;
+/// 30 and 31 decode, and are refused as symbols.
+fn fixed_codes() -> (&'static Decoder, &'static Decoder) {
+	static FIXED: std::sync::OnceLock<(Decoder, Decoder)> = std::sync::OnceLock::new();
 	let (lit, dist) = FIXED.get_or_init(|| {
-		let lit = Huffman::new(&fixed_lit_lengths()).expect("the fixed literal code is valid").0;
-		let dist = Huffman::new(&FIXED_DIST_LENGTHS).expect("the fixed distance code is valid").0;
+		let lit = Decoder::new(&fixed_lit_lengths(), CodeKind::Literals).expect("the fixed literal/length code is complete");
+		let dist = Decoder::new(&[FIXED_DISTANCE_LENGTH; 32], CodeKind::Distances).expect("the fixed distance code is complete");
 		(lit, dist)
 	});
 	(lit, dist)
 }
 
-fn read_dynamic_codes(r: &mut BitReader) -> Result<(Huffman, Huffman)> {
+/// A dynamic block's header (RFC 1951 §3.2.7): its two codes.
+fn read_dynamic_codes(r: &mut BitReader) -> Result<(Decoder, Decoder)> {
 	let hlit = r.bits(5)? as usize + 257;
 	let hdist = r.bits(5)? as usize + 1;
 	let hclen = r.bits(4)? as usize + 4;
-	if hlit > 286 || hdist > 30 {
-		return Err(Error::corrupt("too many codes in a dynamic block"));
+	if hlit > LITERAL_SYMBOLS || hdist > DISTANCE_SYMBOLS {
+		return Err(Error::corrupt(r.used(), Fault::TooManyCodes));
 	}
 	let mut cl_lens = [0u8; 19];
 	for &s in &CL_ORDER[..hclen] {
 		cl_lens[s] = r.bits(3)? as u8;
 	}
-	let (cl, complete) = Huffman::new(&cl_lens)?;
-	if !complete {
-		return Err(Error::corrupt("incomplete code-length code"));
-	}
-	let mut lens = [0u8; 286 + 30];
+	let cl = Decoder::new(&cl_lens, CodeKind::CodeLengths).map_err(|f| Error::corrupt(r.used(), f))?;
+	let mut lens = [0u8; LITERAL_SYMBOLS + DISTANCE_SYMBOLS];
 	let lens = &mut lens[..hlit + hdist];
 	let mut i = 0;
 	while i < lens.len() {
@@ -641,7 +594,7 @@ fn read_dynamic_codes(r: &mut BitReader) -> Result<(Huffman, Huffman)> {
 			0..=15 => (sym as u8, 1),
 			16 => {
 				let Some(&prev) = i.checked_sub(1).map(|p| &lens[p]) else {
-					return Err(Error::corrupt("a repeat with no length before it"));
+					return Err(Error::corrupt(r.used(), Fault::RepeatWithNoLength));
 				};
 				(prev, 3 + r.bits(2)? as usize)
 			}
@@ -649,32 +602,21 @@ fn read_dynamic_codes(r: &mut BitReader) -> Result<(Huffman, Huffman)> {
 			_ => (0, 11 + r.bits(7)? as usize),
 		};
 		if i + repeat > lens.len() {
-			return Err(Error::corrupt("code lengths run past the end"));
+			return Err(Error::corrupt(r.used(), Fault::LengthsOverrun));
 		}
 		lens[i..i + repeat].fill(value);
 		i += repeat;
 	}
 	if lens[END_OF_BLOCK] == 0 {
-		return Err(Error::corrupt("no end-of-block code"));
+		return Err(Error::corrupt(r.used(), Fault::NoEndOfBlock));
 	}
-	let lit = huffman_allowing_single(&lens[..hlit])?;
-	let dist = huffman_allowing_single(&lens[hlit..])?;
+	let lit = Decoder::new(&lens[..hlit], CodeKind::Literals).map_err(|f| Error::corrupt(r.used(), f))?;
+	let dist = Decoder::new(&lens[hlit..], CodeKind::Distances).map_err(|f| Error::corrupt(r.used(), f))?;
 	Ok((lit, dist))
 }
 
-/// An incomplete code is only allowed where the format needs one: no codes at all (a block
-/// with no distances) or a single code of length 1.
-fn huffman_allowing_single(lens: &[u8]) -> Result<Huffman> {
-	let (h, complete) = Huffman::new(lens)?;
-	let used: u16 = h.count[1..].iter().sum();
-	if !complete && !(used == 0 || used == 1 && h.count[1] == 1) {
-		return Err(Error::corrupt("incomplete Huffman code"));
-	}
-	Ok(h)
-}
-
 /// Decode one block into `out`, returning early once it holds at least `stop` bytes.
-fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman, max_len: usize, stop: usize) -> Result<()> {
+fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &Decoder, max_len: usize, stop: usize) -> Result<()> {
 	loop {
 		if out.len() >= stop {
 			return Ok(());
@@ -691,17 +633,17 @@ fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huf
 			return Ok(());
 		}
 		let lc = sym - 257;
-		if lc >= 29 {
-			return Err(Error::corrupt("invalid length code"));
+		if lc >= LEN_BASE.len() {
+			return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
 		}
 		let len = LEN_BASE[lc] as usize + r.bits(LEN_EXTRA[lc] as u32)? as usize;
 		let dc = dist.decode(r)? as usize;
-		if dc >= 30 {
-			return Err(Error::corrupt("invalid distance code"));
+		if dc >= DISTANCE_SYMBOLS {
+			return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
 		}
 		let d = DIST_BASE[dc] as usize + r.bits(DIST_EXTRA[dc] as u32)? as usize;
 		if d > out.len() {
-			return Err(Error::corrupt("a repeat reaches back before the start"));
+			return Err(Error::corrupt(r.used(), Fault::DistanceBeforeStart));
 		}
 		if out.len() + len > max_len {
 			return Err(Error::TooLarge { limit: max_len });
@@ -721,193 +663,6 @@ fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huf
 				left -= n;
 			}
 		}
-	}
-}
-
-/// How many bits of a code [`Huffman::decode`] looks up at once; longer codes are decoded a
-/// bit at a time past these.
-const TABLE_BITS: u32 = 10;
-/// The longest code the format allows.
-const MAX_CODE_BITS: u32 = 15;
-
-/// A canonical Huffman code for decoding: how many codes each length has, the symbols in code
-/// order, and a table of the codes no longer than [`TABLE_BITS`], as zlib's inflate keeps one.
-struct Huffman {
-	count: [u16; 16],
-	symbols: Vec<u16>,
-	/// By the next `table_bits` bits of input: the symbol a code of that many bits or fewer
-	/// starts with them (shifted up 4) and the code's length (the low 4 bits), or 0 if no code
-	/// that short does.
-	table: Vec<u16>,
-	/// `TABLE_BITS`, or fewer if no code is that long.
-	table_bits: u32,
-}
-
-impl Huffman {
-	/// The code for these lengths, and whether it's complete (uses every bit pattern).
-	fn new(lens: &[u8]) -> Result<(Huffman, bool)> {
-		let mut count = [0u16; 16];
-		for &l in lens {
-			count[l as usize] += 1;
-		}
-		let mut left: i32 = 1;
-		for &c in &count[1..] {
-			left = (left << 1) - c as i32;
-			if left < 0 {
-				return Err(Error::corrupt("over-subscribed Huffman code"));
-			}
-		}
-		let mut offset = [0u16; 16];
-		for l in 1..15 {
-			offset[l + 1] = offset[l] + count[l];
-		}
-		let mut symbols = vec![0u16; lens.len()];
-		for (sym, &l) in lens.iter().enumerate() {
-			if l != 0 {
-				symbols[offset[l as usize] as usize] = sym as u16;
-				offset[l as usize] += 1;
-			}
-		}
-		// Each short code, its bits reversed (the input is read lowest bit first), fills every
-		// entry whose low bits are it. The table is built a length at a time, as libdeflate
-		// builds its: doubled, which repeats each shorter code's entries, then each code of
-		// the new length put in its one place.
-		let longest = (1..=MAX_CODE_BITS).rev().find(|&l| count[l as usize] != 0).unwrap_or(1);
-		let table_bits = longest.min(TABLE_BITS);
-		let mut table = Vec::with_capacity(1 << table_bits);
-		table.extend_from_slice(&[0u16; 2]);
-		// The next code, kept reversed and counted up from its top bit, as zlib's
-		// inflate_table counts: a longer code is the shorter one with a 0 after it, which
-		// reversed is the same number.
-		let mut reversed = 0usize;
-		let mut index = 0usize;
-		for len in 1..=table_bits {
-			if len > 1 {
-				table.extend_from_within(..);
-			}
-			for _ in 0..count[len as usize] {
-				table[reversed] = symbols[index] << 4 | len as u16;
-				index += 1;
-				let mut step = 1 << (len - 1);
-				while reversed & step != 0 {
-					step >>= 1;
-				}
-				reversed = if step == 0 { 0 } else { (reversed & (step - 1)) + step };
-			}
-		}
-		Ok((Huffman { count, symbols, table, table_bits }, left == 0))
-	}
-
-	#[inline]
-	fn decode(&self, r: &mut BitReader) -> Result<u16> {
-		r.fill(MAX_CODE_BITS);
-		let entry = self.table[(r.buf & ((1 << self.table_bits) - 1)) as usize];
-		if entry != 0 {
-			r.consume(u32::from(entry & 15))?;
-			return Ok(entry >> 4);
-		}
-		self.decode_long(r)
-	}
-
-	/// A code longer than the table holds (or not a code at all), a bit at a time.
-	fn decode_long(&self, r: &mut BitReader) -> Result<u16> {
-		let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-		for len in 1..=MAX_CODE_BITS {
-			code |= ((r.buf >> (len - 1)) & 1) as i32;
-			let count = self.count[len as usize] as i32;
-			if code - first < count {
-				r.consume(len)?;
-				return Ok(self.symbols[(index + code - first) as usize]);
-			}
-			index += count;
-			first = (first + count) << 1;
-			code <<= 1;
-		}
-		if r.n < MAX_CODE_BITS {
-			return Err(cut_short());
-		}
-		Err(Error::corrupt("a code that isn't in the Huffman code"))
-	}
-}
-
-fn cut_short() -> Error {
-	Error::corrupt("the deflate data is cut short")
-}
-
-/// Reads bits from the lowest bit of each byte up, a word at a time. `buf` holds `n` bits not
-/// yet read; any bits above them are the input's next bits too, or zeros past its end.
-struct BitReader<'a> {
-	data: &'a [u8],
-	/// The next byte not yet in `buf`.
-	pos: usize,
-	buf: u64,
-	n: u32,
-}
-
-impl BitReader<'_> {
-	/// Make `buf` hold at least `want` bits (at most 56), if there are that many left.
-	#[inline]
-	fn fill(&mut self, want: u32) {
-		if self.n >= want {
-			return;
-		}
-		if let Some(word) = self.data.get(self.pos..self.pos + 8) {
-			let word = u64::from_le_bytes(word.try_into().expect("an 8-byte slice"));
-			self.buf |= word << self.n;
-			let bytes = (63 - self.n) / 8;
-			self.pos += bytes as usize;
-			self.n += bytes * 8;
-			return;
-		}
-		while self.n <= 56 {
-			let Some(&b) = self.data.get(self.pos) else { break };
-			self.buf |= u64::from(b) << self.n;
-			self.pos += 1;
-			self.n += 8;
-		}
-	}
-
-	/// Drop `count` bits already looked at.
-	#[inline]
-	fn consume(&mut self, count: u32) -> Result<()> {
-		if count > self.n {
-			return Err(cut_short());
-		}
-		self.buf >>= count;
-		self.n -= count;
-		Ok(())
-	}
-
-	#[inline]
-	fn bits(&mut self, count: u32) -> Result<u32> {
-		self.fill(count);
-		let v = (self.buf & ((1u64 << count) - 1)) as u32;
-		self.consume(count)?;
-		Ok(v)
-	}
-
-	/// Skip to the next byte boundary, and give back the whole bytes read ahead, so the next
-	/// unread byte is at `pos`.
-	fn align(&mut self) {
-		self.pos -= (self.n / 8) as usize;
-		self.buf = 0;
-		self.n = 0;
-	}
-
-	/// How many input bytes have been read, a byte partly read counting as read.
-	fn used(&self) -> usize {
-		self.pos - (self.n / 8) as usize
-	}
-
-	fn take(&mut self, len: usize) -> Result<&[u8]> {
-		let bytes = self.data.get(self.pos..self.pos + len).ok_or_else(|| Error::corrupt("a stored block is cut short"))?;
-		self.pos += len;
-		Ok(bytes)
-	}
-
-	fn bytes_u16(&mut self) -> Result<u16> {
-		let b = self.take(2)?;
-		Ok(u16::from_le_bytes([b[0], b[1]]))
 	}
 }
 
@@ -1033,18 +788,143 @@ mod tests {
 		assert_eq!(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h', b'e', b'l', b'l', b'o'], 100).unwrap(), b"hello");
 	}
 
+	/// The fault of a corrupt result.
+	fn fault(r: Result<Vec<u8>>) -> Option<Fault> {
+		match r {
+			Err(Error::Corrupt { fault, .. }) => Some(fault),
+			_ => None,
+		}
+	}
+
 	#[test]
 	fn rejects_bad_data() {
-		let corrupt = |r: Result<Vec<u8>>| matches!(r, Err(Error::Corrupt(_)));
 		let d = deflate(b"hello hello hello", Compression::Default);
-		assert!(corrupt(inflate(&d[..d.len() - 1], 100)), "cut short");
-		assert!(corrupt(inflate(&[0x07], 100)), "block type 3");
-		assert!(corrupt(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFE], 100)), "stored length check");
-		assert!(corrupt(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h'], 100)), "stored block cut short");
+		assert_eq!(inflate(&d[..d.len() - 1], 100), Err(Error::CutShort { len: d.len() - 1 }));
+		assert_eq!(inflate(&[0x07], 100), Err(Error::corrupt(1, Fault::ReservedBlockType)));
+		assert_eq!(fault(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFE], 100)), Some(Fault::StoredLengthCheck));
+		assert_eq!(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFF, b'h'], 100), Err(Error::CutShort { len: 6 }));
 		// Fixed block: a length-3 match (code 257, 7 bits 0000001) at distance 1 with no
 		// bytes before it.
-		assert!(corrupt(inflate(&[0x03, 0x02, 0x00], 100)), "distance before the start");
-		assert!(corrupt(inflate(&[], 100)));
+		assert_eq!(fault(inflate(&[0x03, 0x02, 0x00], 100)), Some(Fault::DistanceBeforeStart));
+		assert_eq!(inflate(&[], 100), Err(Error::CutShort { len: 0 }));
+	}
+
+	/// A final fixed-code block holding these literal/length symbols, each followed by the
+	/// distance symbol given, with no extra bits.
+	fn fixed_block(syms: &[(usize, Option<usize>)]) -> Vec<u8> {
+		let lit = canonical_codes(&fixed_lit_lengths());
+		let dist = canonical_codes(&[FIXED_DISTANCE_LENGTH; 32]);
+		let lens = fixed_lit_lengths();
+		let mut w = BitWriter::default();
+		w.bits(1, 1);
+		w.bits(1, 2);
+		for &(s, d) in syms {
+			w.bits(lit[s].into(), lens[s].into());
+			if let Some(d) = d {
+				w.bits(dist[d].into(), FIXED_DISTANCE_LENGTH.into());
+			}
+		}
+		w.bits(lit[END_OF_BLOCK].into(), lens[END_OF_BLOCK].into());
+		w.finish()
+	}
+
+	#[test]
+	fn refuses_symbols_that_never_occur() {
+		let a = usize::from(b'a');
+		assert_eq!(inflate(&fixed_block(&[(a, None), (257, Some(0))]), 100).as_deref(), Ok(&b"aaaa"[..]));
+		assert_eq!(fault(inflate(&fixed_block(&[(286, None)]), 100)), Some(Fault::InvalidSymbol));
+		assert_eq!(fault(inflate(&fixed_block(&[(287, None)]), 100)), Some(Fault::InvalidSymbol));
+		assert_eq!(fault(inflate(&fixed_block(&[(a, None), (257, Some(30))]), 100)), Some(Fault::InvalidSymbol));
+		assert_eq!(fault(inflate(&fixed_block(&[(a, None), (257, Some(31))]), 100)), Some(Fault::InvalidSymbol));
+	}
+
+	/// The start of a final dynamic block declaring `hlit` and `hdist` codes, with these
+	/// code-length code lengths (in symbol order, 0 to 18).
+	fn dynamic_start(hlit: u32, hdist: u32, cl_lens: &[u8; 19]) -> BitWriter {
+		let mut w = BitWriter::default();
+		w.bits(1, 1);
+		w.bits(2, 2);
+		w.bits(hlit - 257, 5);
+		w.bits(hdist - 1, 5);
+		w.bits(15, 4);
+		for &s in &CL_ORDER {
+			w.bits(cl_lens[s].into(), 3);
+		}
+		w
+	}
+
+	#[test]
+	fn refuses_bad_dynamic_headers() {
+		let mut w = BitWriter::default();
+		w.bits(0b101, 3);
+		w.bits(30, 5);
+		w.bits(0, 9);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::TooManyCodes), "287 literal/length codes");
+		let mut w = BitWriter::default();
+		w.bits(0b101, 3);
+		w.bits(0, 5);
+		w.bits(30, 5);
+		w.bits(0, 4);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::TooManyCodes), "31 distance codes");
+
+		let mut cl = [0u8; 19];
+		cl[..3].fill(1);
+		assert_eq!(fault(inflate(&dynamic_start(257, 1, &cl).finish(), 100)), Some(Fault::OverSubscribedCode));
+		let mut cl = [0u8; 19];
+		cl[0] = 1;
+		assert_eq!(fault(inflate(&dynamic_start(257, 1, &cl).finish(), 100)), Some(Fault::IncompleteCode));
+
+		// Symbol 0 is the code 0 and symbol 16 (or 18) the code 1.
+		let mut cl = [0u8; 19];
+		cl[0] = 1;
+		cl[16] = 1;
+		let mut w = dynamic_start(257, 1, &cl);
+		w.bits(1, 1);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::RepeatWithNoLength));
+		let mut cl = [0u8; 19];
+		cl[0] = 1;
+		cl[18] = 1;
+		let mut w = dynamic_start(257, 1, &cl);
+		// 138 zeros twice: past the 258 lengths declared.
+		w.bits(1, 1);
+		w.bits(127, 7);
+		w.bits(1, 1);
+		w.bits(127, 7);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::LengthsOverrun));
+		let mut w = dynamic_start(257, 1, &cl);
+		// 138 and 120 zeros: every length 0, end-of-block's too.
+		w.bits(1, 1);
+		w.bits(127, 7);
+		w.bits(1, 1);
+		w.bits(109, 7);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::NoEndOfBlock));
+	}
+
+	#[test]
+	fn refuses_a_distance_when_the_block_has_no_distance_code() {
+		let mut lit = [0u8; 286];
+		lit[usize::from(b'a')] = 1;
+		lit[END_OF_BLOCK] = 2;
+		lit[257] = 2;
+		let dist = [0u8; 30];
+		let header = DynamicHeader::new(&lit, &dist);
+		let codes = canonical_codes(&lit);
+		let send = |w: &mut BitWriter, s: usize| w.bits(codes[s].into(), lit[s].into());
+		let mut w = BitWriter::default();
+		w.bits(1, 1);
+		w.bits(2, 2);
+		header.write(&mut w);
+		send(&mut w, usize::from(b'a'));
+		send(&mut w, END_OF_BLOCK);
+		assert_eq!(inflate(&w.finish(), 100).as_deref(), Ok(&b"a"[..]), "literals only are fine");
+		let mut w = BitWriter::default();
+		w.bits(1, 1);
+		w.bits(2, 2);
+		header.write(&mut w);
+		send(&mut w, usize::from(b'a'));
+		send(&mut w, 257);
+		w.bits(0, 16);
+		assert_eq!(fault(inflate(&w.finish(), 100)), Some(Fault::UnknownCode));
 	}
 
 	#[test]
@@ -1074,7 +954,7 @@ mod tests {
 		for &b in &data {
 			freq[b as usize] += 1;
 		}
-		assert!(code_lengths(&freq, 15).iter().any(|&l| u32::from(l) > TABLE_BITS));
+		assert!(code_lengths(&freq, 15).iter().any(|&l| u32::from(l) > crate::huffman::TABLE_BITS));
 		let raw = deflate(&data, Compression::Fast);
 		assert_eq!(inflate(&raw, data.len()).as_deref(), Ok(&data[..]));
 		// Cut anywhere, it's an error and never a panic.

@@ -71,7 +71,7 @@ fn we_read_gzips() {
 		return;
 	}
 	for data in samples() {
-		for level in ["-1", "-6", "-9"] {
+		for level in ["-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9"] {
 			let gz = gzip_tool(&["-c", level], &data).unwrap();
 			assert!(gzip::decompress(&gz, data.len()).unwrap() == data, "{} bytes at gzip {level}", data.len());
 		}

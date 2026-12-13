@@ -2,8 +2,17 @@
 //! as PNG stores its pixels.
 
 use crate::checksum::adler32;
-use crate::deflate::{Compression, deflate, inflate_counted, inflate_prefix};
-use crate::{Error, Result};
+use crate::deflate::{Compression, deflate, inflate_into};
+use crate::{Check, Error, Fault, Result, Unsupported};
+
+/// CMF and FLG.
+const HEADER_LEN: usize = 2;
+/// CM: deflate, the only method RFC 1950 defines.
+const DEFLATE: u8 = 8;
+/// CINFO of a 32 KiB window, the largest RFC 1950 allows.
+const MAX_CINFO: u8 = 7;
+/// The FLG bit that says a preset dictionary is needed.
+const FDICT: u8 = 0x20;
 
 /// Compress `data` into a zlib stream.
 pub fn compress(data: &[u8], level: Compression) -> Vec<u8> {
@@ -29,14 +38,16 @@ pub fn decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>> {
 /// record each object's size uncompressed, but not where its zlib stream ends.
 pub fn decompress_counted(data: &[u8], max_len: usize) -> Result<(Vec<u8>, usize)> {
 	check_header(data)?;
-	let (out, used) = inflate_counted(&data[2..], max_len)?;
-	let Some(sum) = data[2 + used..].first_chunk::<4>() else {
-		return Err(Error::corrupt("the zlib stream is missing its checksum"));
+	let mut out = Vec::new();
+	let end = inflate_into(data, HEADER_LEN, &mut out, max_len, usize::MAX)?;
+	let Some(sum) = data.get(end..).and_then(|rest| rest.first_chunk::<4>()) else {
+		return Err(Error::CutShort { len: data.len() });
 	};
-	if u32::from_be_bytes(*sum) != adler32(&out) {
-		return Err(Error::corrupt("the zlib checksum doesn't match"));
+	let (stored, computed) = (u32::from_be_bytes(*sum), adler32(&out));
+	if stored != computed {
+		return Err(Error::Mismatch { check: Check::Adler32, stored, computed });
 	}
-	Ok((out, 2 + used + 4))
+	Ok((out, end + 4))
 }
 
 /// At least the first `want` bytes of a zlib stream (all of them, if there are fewer),
@@ -44,22 +55,27 @@ pub fn decompress_counted(data: &[u8], max_len: usize) -> Result<(Vec<u8>, usize
 /// reads a delta's sizes. Checks the header but not the checksum, which it doesn't reach.
 pub fn decompress_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec<u8>> {
 	check_header(data)?;
-	inflate_prefix(&data[2..], want, max_len)
+	let mut out = Vec::new();
+	inflate_into(data, HEADER_LEN, &mut out, max_len, want)?;
+	Ok(out)
 }
 
 /// That `data` starts with a zlib header this can decompress.
 fn check_header(data: &[u8]) -> Result<()> {
 	let [cmf, flg, ..] = *data else {
-		return Err(Error::corrupt("the zlib stream is cut short"));
+		return Err(Error::CutShort { len: data.len() });
 	};
-	if cmf & 0x0F != 8 || cmf >> 4 > 7 {
-		return Err(Error::corrupt("not a zlib stream (unknown compression method or window size)"));
+	if cmf & 0x0F != DEFLATE {
+		return Err(Error::corrupt(0, Fault::UnknownMethod));
+	}
+	if cmf >> 4 > MAX_CINFO {
+		return Err(Error::corrupt(0, Fault::WindowTooLarge));
 	}
 	if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
-		return Err(Error::corrupt("not a zlib stream (bad header check)"));
+		return Err(Error::corrupt(1, Fault::HeaderCheck));
 	}
-	if flg & 0x20 != 0 {
-		return Err(Error::corrupt("the zlib stream needs a preset dictionary"));
+	if flg & FDICT != 0 {
+		return Err(Error::Unsupported(Unsupported::PresetDictionary));
 	}
 	Ok(())
 }
@@ -103,16 +119,34 @@ mod tests {
 	#[test]
 	fn rejects_bad_streams() {
 		let z = compress(b"hello hello hello", Compression::Default);
-		let corrupt = |r: Result<Vec<u8>>| matches!(r, Err(Error::Corrupt(_)));
-		assert!(corrupt(decompress(&z[..z.len() - 1], 100)), "cut-off checksum");
-		assert!(corrupt(decompress(&z[..4], 100)), "cut-off data");
+		let n = z.len();
+		assert_eq!(decompress(&z[..n - 1], 100), Err(Error::CutShort { len: n - 1 }), "cut-off checksum");
+		assert_eq!(decompress(&z[..n - 4], 100), Err(Error::CutShort { len: n - 4 }), "no checksum");
+		assert_eq!(decompress(&z[..4], 100), Err(Error::CutShort { len: 4 }), "cut-off data");
 		let mut bad_sum = z.clone();
 		*bad_sum.last_mut().unwrap() ^= 1;
-		assert!(corrupt(decompress(&bad_sum, 100)));
-		assert!(corrupt(decompress(&[0x78, 0x9D, 0x03, 0x00], 100)), "bad header check");
-		assert!(corrupt(decompress(&[0x79, 0x9C], 100)), "unknown method");
-		assert!(corrupt(decompress(&[0x78, 0xBB, 0, 0, 0, 1], 100)), "preset dictionary");
-		assert!(corrupt(decompress(&[], 100)));
+		let computed = adler32(b"hello hello hello");
+		assert_eq!(decompress(&bad_sum, 100), Err(Error::Mismatch { check: Check::Adler32, stored: computed ^ 1, computed }));
+		assert_eq!(decompress(&[0x78, 0x9D, 0x03, 0x00], 100), Err(Error::corrupt(1, Fault::HeaderCheck)));
+		assert_eq!(decompress(&[0x79, 0x9C], 100), Err(Error::corrupt(0, Fault::UnknownMethod)));
+		assert_eq!(decompress(&[0x78, 0xBB, 0, 0, 0, 1], 100), Err(Error::Unsupported(Unsupported::PresetDictionary)));
+		assert_eq!(decompress(&[], 100), Err(Error::CutShort { len: 0 }));
+		assert_eq!(decompress(&[0x78], 100), Err(Error::CutShort { len: 1 }));
+	}
+
+	#[test]
+	fn cut_anywhere_is_an_error() {
+		let data: Vec<u8> = (0..20_000u32).flat_map(|i| format!("{} ", i % 300).into_bytes()).collect();
+		for level in [Compression::Level(0), Compression::Level(1), Compression::Default, Compression::Level(9)] {
+			let z = compress(&data, level);
+			for end in 0..z.len() {
+				match decompress(&z[..end], data.len()) {
+					Err(Error::CutShort { len }) => assert_eq!(len, end),
+					Err(Error::Corrupt { .. }) => {}
+					other => panic!("{level:?} cut to {end}: {other:?}"),
+				}
+			}
+		}
 	}
 
 	#[test]
