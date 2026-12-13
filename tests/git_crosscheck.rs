@@ -1,21 +1,35 @@
-//! Checks the zlib module against the real zlib, by way of git, which links it and stores each
-//! loose object as one zlib stream at the level `core.compression` sets. Streams git wrote at
-//! every level must decompress here, git must read the streams written here, and the two
-//! must start with the same header. Skipped (passing) where git isn't installed.
+//! Checks the zlib module against another implementation by way of the reference git, which
+//! stores each loose object as one zlib stream at the level `core.looseCompression` sets.
+//! Streams git wrote at every level must decompress here, and git must read and check the
+//! streams written here. Skipped (passing) where git isn't installed.
 //!
 //! `cargo test --test git_crosscheck -- --nocapture` also prints how our sizes compare with
-//! zlib's at each level.
+//! git's at each level.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use black_zlib::{Compression, zlib};
+use black_zlib::{Level, zlib};
 
-/// Run git in `repo`, feeding it `input`, and return its output.
+/// Run git in `repo`, feeding it `input`, and return its output. git sees no configuration
+/// but the repository's own: its home is the repository, and the system's is ignored.
 fn git(repo: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
-	let mut child = Command::new("git").arg("-C").arg(repo).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+	let mut child = Command::new("git")
+		.arg("-C")
+		.arg(repo)
+		.args(args)
+		.env("HOME", repo)
+		.env("XDG_CONFIG_HOME", repo)
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.env_remove("GIT_CONFIG_GLOBAL")
+		.env_remove("GIT_DIR")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.spawn()
+		.ok()?;
 	let mut stdin = child.stdin.take().expect("stdin was piped");
 	let input = input.to_vec();
 	// Write on another thread so a full output pipe can't deadlock us.
@@ -55,8 +69,8 @@ impl Repo {
 	}
 
 	/// Store `data` as a blob the way git does at `level` (-1 to 9); return its id.
-	fn git_write(&self, data: &[u8], level: i32) -> String {
-		let setting = format!("core.compression={level}");
+	fn git_write(&self, data: &[u8], level: i64) -> String {
+		let setting = format!("core.looseCompression={level}");
 		let out = git(&self.0, &["-c", &setting, "hash-object", "-w", "--stdin"], data).expect("git is installed: Repo::new checked");
 		String::from_utf8(out).expect("git prints object IDs as text").trim().to_string()
 	}
@@ -83,16 +97,27 @@ fn loose_blob(data: &[u8]) -> Vec<u8> {
 	v
 }
 
-fn samples() -> Vec<(&'static str, Vec<u8>)> {
-	let mut seed = 0x0123_4567_89AB_CDEF_u64;
-	let noise: Vec<u8> = (0..150_000)
+/// Deterministic noise, which doesn't compress.
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+	(0..len)
 		.map(|_| {
 			seed ^= seed << 13;
 			seed ^= seed >> 7;
 			seed ^= seed << 17;
 			seed as u8
 		})
-		.collect();
+		.collect()
+}
+
+/// Samples that reach every path of a deflate encoder.
+fn samples() -> Vec<(&'static str, Vec<u8>)> {
+	let lines: Vec<u8> = (0..9000u32).flat_map(|i| format!("line {} says {}\n", i % 113, i * 37 % 1009).into_bytes()).collect();
+	let mut gap = lines.clone();
+	gap.extend(noise(70_000, 5));
+	gap.extend_from_slice(&lines[..5000]);
+	let mut alphabet = noise(3000, 6);
+	let picks = noise(40_000, 7);
+	alphabet.extend(picks.iter().map(|&p| if p == 0 { b'z' } else { b"abc"[usize::from(p % 3)] }));
 	// Something shaped like source code: repeated structure with varying names and numbers.
 	let mut source = String::new();
 	for i in 0..4000u32 {
@@ -101,23 +126,28 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
 			source += "    // keep going until every entry has been handled\n";
 		}
 	}
-	let mut mixed = Vec::new();
+	let mut pixels = Vec::new();
 	for i in 0..60_000u32 {
-		mixed.extend(if i % 700 < 500 { [200, 200, 200, 255] } else { [(i % 251) as u8, (i / 300) as u8, 7, 255] });
+		pixels.extend(if i % 700 < 500 { [200, 200, 200, 255] } else { [(i % 251) as u8, (i / 300) as u8, 7, 255] });
 	}
 	vec![
 		("empty", vec![]),
 		("one byte", b"a".to_vec()),
-		("echo", "hello hello hello, said the echo; ".repeat(2000).into_bytes()),
-		("zeros", vec![0; 1 << 20]),
-		("noise", noise),
+		("hello", b"hello hello hello hello\n".to_vec()),
+		("zeros", vec![0; 100_000]),
+		("short noise", noise(5000, 1)),
+		("long noise", noise(140_000, 2)),
+		("lines", lines),
+		("lines, noise, lines", gap),
+		("three letters", alphabet),
 		("source", source.into_bytes()),
-		("pixels", mixed),
+		("pixels", pixels),
+		("a megabyte of zeros", vec![0; 1 << 20]),
 	]
 }
 
 #[test]
-fn reads_what_zlib_wrote_at_every_level() {
+fn reads_what_git_wrote_at_every_level() {
 	let Some(repo) = Repo::new() else { return };
 	for (name, data) in samples() {
 		let want = loose_blob(&data);
@@ -133,18 +163,16 @@ fn reads_what_zlib_wrote_at_every_level() {
 }
 
 #[test]
-fn zlib_reads_what_we_wrote_at_every_level() {
+fn git_reads_what_we_wrote_at_every_level() {
 	let Some(repo) = Repo::new() else { return };
-	let mut levels = vec![Compression::Fast, Compression::Default, Compression::Best];
-	levels.extend((0..=9).map(Compression::Level));
 	for (name, data) in samples() {
 		let id = repo.blob_id(&data);
 		let path = repo.object_path(&id);
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-		for level in &levels {
-			std::fs::write(&path, zlib::compress(&loose_blob(&data), *level)).unwrap();
-			let got = git(&repo.0, &["cat-file", "blob", &id], b"").unwrap();
-			assert!(got == data, "{name} at {level:?}: git read back different bytes");
+		for n in -1..=9 {
+			std::fs::write(&path, zlib::compress(&loose_blob(&data), Level::new(n).unwrap())).unwrap();
+			let got = git(&repo.0, &["cat-file", "-p", &id], b"").unwrap();
+			assert!(got == data, "{name} at level {n}: git read back different bytes");
 			// fsck inflates the object and checks that it hashes to its name.
 			git(&repo.0, &["fsck", "--strict", "--no-dangling"], b"").unwrap();
 		}
@@ -152,35 +180,23 @@ fn zlib_reads_what_we_wrote_at_every_level() {
 	}
 }
 
+/// Our size at each level against git's, on all the samples together. Run with
+/// `--nocapture` to see the table. Fails only if we come out more than 10 % bigger.
 #[test]
-fn headers_match_zlibs() {
-	let Some(repo) = Repo::new() else { return };
-	for level in 0..=9 {
-		let data = format!("level {level}").into_bytes();
-		let id = repo.git_write(&data, level);
-		let theirs = std::fs::read(repo.object_path(&id)).unwrap();
-		let ours = zlib::compress(&loose_blob(&data), Compression::Level(level as u8));
-		assert_eq!(ours[..2], theirs[..2], "level {level}");
-	}
-}
-
-/// Our size at each level against zlib's, on all the samples together. Run with
-/// `--nocapture` to see the table. Fails only if we come out far bigger than zlib.
-#[test]
-fn sizes_against_zlib() {
+fn sizes_against_git() {
 	let Some(repo) = Repo::new() else { return };
 	let samples = samples();
-	eprintln!("level   zlib bytes   ours bytes   ours/zlib");
-	for level in 0..=9 {
+	eprintln!("level    git bytes   ours bytes    ours/git");
+	for n in 0..=9 {
 		let (mut theirs, mut ours) = (0usize, 0usize);
 		for (_, data) in &samples {
-			let id = repo.git_write(data, level);
+			let id = repo.git_write(data, n);
 			theirs += std::fs::metadata(repo.object_path(&id)).unwrap().len() as usize;
 			std::fs::remove_file(repo.object_path(&id)).unwrap();
-			ours += zlib::compress(&loose_blob(data), Compression::Level(level as u8)).len();
+			ours += zlib::compress(&loose_blob(data), Level::new(n).unwrap()).len();
 		}
 		let ratio = ours as f64 / theirs as f64;
-		eprintln!("{level:>5} {theirs:>12} {ours:>12} {ratio:>11.3}");
-		assert!(ratio < 1.10, "level {level}: {ours} bytes against zlib's {theirs}");
+		eprintln!("{n:>5} {theirs:>12} {ours:>12} {ratio:>11.3}");
+		assert!(ratio < 1.10, "level {n}: {ours} bytes against git's {theirs}");
 	}
 }

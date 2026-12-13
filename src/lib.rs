@@ -7,9 +7,9 @@
 //! - [`checksum`]: CRC-32 and Adler-32.
 //!
 //! ```
-//! use black_zlib::{gzip, Compression};
+//! use black_zlib::{Level, gzip};
 //!
-//! let packed = gzip::compress(b"hello hello hello", Compression::Default);
+//! let packed = gzip::compress(b"hello hello hello", Level::DEFAULT);
 //! assert_eq!(gzip::decompress(&packed, 1 << 20)?, b"hello hello hello");
 //! # Ok::<(), black_zlib::Error>(())
 //! ```
@@ -22,5 +22,5 @@ pub mod gzip;
 mod huffman;
 pub mod zlib;
 
-pub use deflate::Compression;
+pub use deflate::Level;
 pub use error::{Check, Error, Fault, Result, Unsupported};
