@@ -14,11 +14,13 @@
 //! # Ok::<(), black_zlib::Error>(())
 //! ```
 
+mod bits;
 pub mod checksum;
 pub mod deflate;
 mod error;
 pub mod gzip;
+mod huffman;
 pub mod zlib;
 
 pub use deflate::Compression;
-pub use error::{Error, Result};
+pub use error::{Check, Error, Fault, Result, Unsupported};
