@@ -52,7 +52,9 @@ pub fn decompress_counted(data: &[u8], max_len: usize) -> Result<(Vec<u8>, usize
 
 /// At least the first `want` bytes of a zlib stream (all of them, if there are fewer),
 /// decompressing no further: enough to read a header at the start of a large stream, as git
-/// reads a delta's sizes. Checks the header but not the checksum, which it doesn't reach.
+/// reads a delta's sizes. Checks the header but not the checksum, which it doesn't reach. A
+/// stream cut short after enough output still gives its prefix, whatever kind of block the cut
+/// falls in; only a cut before `want` bytes is [`Error::CutShort`].
 pub fn decompress_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec<u8>> {
 	check_header(data)?;
 	let mut out = Vec::new();
@@ -114,6 +116,31 @@ mod tests {
 			assert!(decompress_prefix(&z[..z.len() / 2], 20, data.len()).unwrap().len() >= 20);
 		}
 		assert!(decompress_prefix(b"not zlib", 1, 10).is_err());
+	}
+
+	#[test]
+	fn a_prefix_comes_from_a_stored_block_cut_short() {
+		let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+		let stored = compress(&data, Level::new(0).unwrap());
+		// An empty fixed-Huffman block, not final, then the same stored block: the zlib header, the
+		// three block-type bits and seven of end-of-block, then the stored block's three bits.
+		let mut after_huffman = vec![0x78, 0x01, 0x02, 0x04];
+		after_huffman.extend_from_slice(&stored[3..]);
+		assert_eq!(decompress(&after_huffman, data.len()).unwrap(), data);
+		for (name, z, before_data) in [("stored", &stored, 2 + 5), ("after a Huffman block", &after_huffman, 4 + 4)] {
+			for cut in 0..=z.len() {
+				let prefix = decompress_prefix(&z[..cut], 10, data.len());
+				if cut >= before_data + 10 {
+					let prefix = prefix.unwrap_or_else(|error| panic!("{name}, cut at {cut}: {error}"));
+					assert!(prefix.len() >= 10 && data.starts_with(&prefix), "{name}, cut at {cut}");
+				} else {
+					assert_eq!(prefix, Err(Error::CutShort { len: cut }), "{name}, cut at {cut}");
+				}
+				if cut < z.len() {
+					assert_eq!(decompress(&z[..cut], data.len()), Err(Error::CutShort { len: cut }), "{name}, whole, cut at {cut}");
+				}
+			}
+		}
 	}
 
 	#[test]
