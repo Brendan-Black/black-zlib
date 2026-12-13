@@ -662,7 +662,12 @@ pub(crate) fn inflate_into(data: &[u8], start: usize, out: &mut Vec<u8>, max_len
 				if r.u16_le()? != !len {
 					return Err(Error::corrupt(r.used() - 4, Fault::StoredLengthCheck));
 				}
-				let bytes = r.take(len as usize)?;
+				// What is present of a block cut short still counts toward a prefix: only a cut before
+				// `stop` bytes are out is cut short.
+				let bytes = r.take_up_to(len as usize);
+				if bytes.len() < len as usize && out.len() + bytes.len() < stop {
+					return Err(r.cut_short());
+				}
 				if out.len() + bytes.len() > max_len {
 					return Err(Error::TooLarge { limit: max_len });
 				}

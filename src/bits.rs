@@ -86,6 +86,15 @@ impl<'a> BitReader<'a> {
 		Ok(bytes)
 	}
 
+	/// Up to `len` whole bytes, fewer when the data ends first; the reader must be aligned.
+	pub(crate) fn take_up_to(&mut self, len: usize) -> &'a [u8] {
+		debug_assert_eq!(self.n, 0);
+		let end = self.data.len().min(self.pos + len);
+		let bytes = &self.data[self.pos.min(end)..end];
+		self.pos += bytes.len();
+		bytes
+	}
+
 	/// A 16-bit little-endian number from whole bytes; the reader must be aligned.
 	pub(crate) fn u16_le(&mut self) -> Result<u16> {
 		let b = self.take(2)?;
