@@ -1,7 +1,7 @@
 //! Raw deflate data (RFC 1951), the compression inside zlib, gzip, zip and PNG.
 //!
-//! [`deflate`] finds repeats with hash chains (and lazy matching, apart from
-//! [`Compression::Fast`]), then writes each block whichever way is smallest: with Huffman
+//! [`deflate`] finds repeats with hash chains (and, at most levels, lazy matching),
+//! then writes each block whichever way is smallest: with Huffman
 //! codes built for that block, with the fixed codes, or stored as is. [`inflate`] reads any
 //! valid deflate data, up to a size limit the caller sets.
 
@@ -10,22 +10,90 @@ use crate::error::Fault;
 use crate::huffman::{CodeKind, Decoder, Shape};
 use crate::{Error, Result};
 
-/// How hard [`deflate`] (and the zlib and gzip `compress` functions) look for repeats.
+/// How hard [`deflate`] (and the zlib and gzip `compress` functions) look for repeats: a
+/// level on the scale git's `core.compression` uses, or the default.
 ///
-/// `Fast`, `Default` and `Best` are the three named presets. `Level` takes zlib's numeric
-/// scale, the one tools like git configure: `Level(0)` stores the data uncompressed, and
-/// `Level(1)` to `Level(9)` run from quickest to smallest, searching the way zlib's levels
-/// of the same number do. Levels above 9 count as 9.
+/// Level 0 stores the data uncompressed; 1 is the quickest and 9 the smallest. [`DEFAULT`]
+/// (git's −1) compresses as one of 1 to 9, the one this crate thinks best.
+///
+/// [`DEFAULT`]: Level::DEFAULT
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Compression {
-	/// Quickest: the first few candidates, no lazy matching.
-	Fast,
+pub struct Level(Choice);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Choice {
 	#[default]
 	Default,
-	/// Smallest output: longer searches.
-	Best,
-	/// zlib's numeric level: 0 (stored, no compression) to 9 (smallest).
-	Level(u8),
+	/// 0 to 9.
+	Number(u8),
+}
+
+/// The level [`Level::DEFAULT`] compresses as.
+const DEFAULT_NUMBER: u8 = 6;
+
+impl Level {
+	/// The default level.
+	pub const DEFAULT: Level = Level(Choice::Default);
+
+	/// The level git's config gives as `n`: −1 for the default, or 0 to 9. `None` for any
+	/// other number, which isn't a level.
+	pub const fn new(n: i64) -> Option<Level> {
+		match n {
+			-1 => Some(Level::DEFAULT),
+			0..=9 => Some(Level(Choice::Number(n as u8))),
+			_ => None,
+		}
+	}
+
+	/// 0 to 9: the level this one compresses as.
+	fn number(self) -> u8 {
+		match self.0 {
+			Choice::Default => DEFAULT_NUMBER,
+			Choice::Number(n) => n,
+		}
+	}
+
+	/// True when the data is to be stored as is, with no search at all.
+	fn stored(self) -> bool {
+		self.number() == 0
+	}
+
+	fn params(self) -> Params {
+		let p = |max_chain, max_lazy, nice| Params { max_chain, max_lazy, nice };
+		match self.number() {
+			0 | 1 => p(4, None, 8),
+			2 => p(8, None, 16),
+			3 => p(32, None, 32),
+			4 => p(16, Some(4), 16),
+			5 => p(32, Some(16), 32),
+			6 => p(128, Some(16), 128),
+			7 => p(256, Some(32), 128),
+			8 => p(1024, Some(128), MAX_MATCH),
+			_ => p(4096, Some(MAX_MATCH), MAX_MATCH),
+		}
+	}
+
+	/// A zlib header's FLEVEL, by RFC 1950's four meanings: 0 for the quickest levels (0 and
+	/// 1), 1 for fast ones (2 to 5), 2 for the default and 6 to 8, 3 for the smallest (9).
+	pub(crate) fn flevel(self) -> u8 {
+		match self.0 {
+			Choice::Default => 2,
+			Choice::Number(0 | 1) => 0,
+			Choice::Number(2..=5) => 1,
+			Choice::Number(6..=8) => 2,
+			Choice::Number(_) => 3,
+		}
+	}
+
+	/// A gzip header's XFL, by RFC 1952's meanings: 4 for the quickest levels (0 and 1), 2
+	/// for the smallest (9), 0 otherwise.
+	pub(crate) fn xfl(self) -> u8 {
+		match self.number() {
+			0 | 1 => 4,
+			9 => 2,
+			_ => 0,
+		}
+	}
 }
 
 /// How the matcher searches at one level.
@@ -37,53 +105,6 @@ struct Params {
 	max_lazy: Option<usize>,
 	/// Stop searching once a match is this long.
 	nice: usize,
-}
-
-impl Compression {
-	/// True when the data is to be stored as is, with no search at all.
-	fn stored(self) -> bool {
-		self == Compression::Level(0)
-	}
-
-	fn params(self) -> Params {
-		let p = |max_chain, max_lazy, nice| Params { max_chain, max_lazy, nice };
-		match self {
-			Compression::Fast => p(8, None, 32),
-			Compression::Default => p(128, Some(32), 128),
-			Compression::Best => p(1024, Some(32), MAX_MATCH),
-			// After zlib's configuration table (deflate.c): its chain and nice lengths, and
-			// its lazy-match limits for the levels that match lazily. Level 0 never searches.
-			Compression::Level(0 | 1) => p(4, None, 8),
-			Compression::Level(2) => p(8, None, 16),
-			Compression::Level(3) => p(32, None, 32),
-			Compression::Level(4) => p(16, Some(4), 16),
-			Compression::Level(5) => p(32, Some(16), 32),
-			Compression::Level(6) => p(128, Some(16), 128),
-			Compression::Level(7) => p(256, Some(32), 128),
-			Compression::Level(8) => p(1024, Some(128), MAX_MATCH),
-			Compression::Level(_) => p(4096, Some(MAX_MATCH), MAX_MATCH),
-		}
-	}
-
-	/// The 2-bit level hint in a zlib header (0 quickest to 3 smallest), set as zlib sets it.
-	pub(crate) fn zlib_hint(self) -> u8 {
-		match self {
-			Compression::Fast | Compression::Level(0 | 1) => 0,
-			Compression::Level(2..=5) => 1,
-			Compression::Default | Compression::Level(6) => 2,
-			Compression::Best | Compression::Level(_) => 3,
-		}
-	}
-
-	/// gzip's XFL byte: 4 for the quickest level, 2 for the smallest, otherwise 0, as gzip
-	/// sets it.
-	pub(crate) fn gzip_xfl(self) -> u8 {
-		match self {
-			Compression::Fast | Compression::Level(1) => 4,
-			Compression::Best | Compression::Level(9..) => 2,
-			_ => 0,
-		}
-	}
 }
 
 // ---------- the format's tables ----------
@@ -130,7 +151,7 @@ struct Symbol {
 const BLOCK_SYMBOLS: usize = 1 << 15;
 
 /// Compress `data` into raw deflate data, with no zlib wrapper.
-pub fn deflate(data: &[u8], level: Compression) -> Vec<u8> {
+pub fn deflate(data: &[u8], level: Level) -> Vec<u8> {
 	let mut w = BitWriter::default();
 	if level.stored() {
 		write_stored(&mut w, data, true);
@@ -187,7 +208,7 @@ struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-	fn new(data: &'a [u8], level: Compression) -> Self {
+	fn new(data: &'a [u8], level: Level) -> Self {
 		let Params { max_chain, nice: good_enough, .. } = level.params();
 		Matcher { data, head: vec![NONE; 1 << HASH_BITS], prev: vec![NONE; WINDOW], max_chain, good_enough }
 	}
@@ -666,11 +687,11 @@ fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &Dec
 	}
 }
 
-/// The named presets and every numeric level, for tests to loop over.
+/// The default and every numbered level, for tests to loop over.
 #[cfg(test)]
-pub(crate) fn every_level() -> Vec<Compression> {
-	let mut levels = vec![Compression::Fast, Compression::Default, Compression::Best];
-	levels.extend((0..=10).map(Compression::Level));
+pub(crate) fn every_level() -> Vec<Level> {
+	let mut levels = vec![Level::DEFAULT];
+	levels.extend((0..=9).map(|n| Level::new(n).expect("0 to 9 are levels")));
 	levels
 }
 
@@ -681,30 +702,30 @@ mod tests {
 	#[test]
 	fn level_zero_stores() {
 		let data = noise(200_000, 5);
-		let raw = deflate(&data, Compression::Level(0));
+		let raw = deflate(&data, Level::new(0).unwrap());
 		// Four stored blocks, 5 header bytes each.
 		assert_eq!(raw.len(), data.len() + 4 * 5);
 		assert_eq!(inflate(&raw, data.len()).unwrap(), data);
-		assert_eq!(deflate(b"", Compression::Level(0)), [0x01, 0x00, 0x00, 0xFF, 0xFF]);
+		assert_eq!(deflate(b"", Level::new(0).unwrap()), [0x01, 0x00, 0x00, 0xFF, 0xFF]);
 		// Even repeats aren't searched for.
-		assert_eq!(deflate(&[7; 1000], Compression::Level(0)).len(), 1005);
+		assert_eq!(deflate(&[7; 1000], Level::new(0).unwrap()).len(), 1005);
 	}
 
 	#[test]
 	fn higher_levels_are_no_bigger() {
 		let text: Vec<u8> = (0..3000u32).flat_map(|i| format!("line {} of {}; ", i % 97, i % 13).into_bytes()).collect();
 		for data in [screenish(300, 200), text] {
-			let sizes: Vec<usize> = (1..=9).map(|n| deflate(&data, Compression::Level(n)).len()).collect();
+			let sizes: Vec<usize> = (1..=9).map(|n| deflate(&data, Level::new(n).unwrap()).len()).collect();
 			// Allow a little noise between neighbouring levels, but the ends must be ordered.
 			assert!(sizes[8] <= sizes[0], "level sizes {sizes:?}");
 			assert!(sizes[8] < data.len() / 4, "level sizes {sizes:?} of {}", data.len());
 		}
-		assert_eq!(deflate(b"x", Compression::Level(200)), deflate(b"x", Compression::Level(9)));
+		assert_eq!((Level::new(-2), Level::new(10), Level::new(-1)), (None, None, Some(Level::DEFAULT)));
 	}
 
 	#[test]
 	fn counts_what_it_used() {
-		let mut d = deflate(b"hello hello hello", Compression::Default);
+		let mut d = deflate(b"hello hello hello", Level::DEFAULT);
 		let len = d.len();
 		d.extend(b"trailing");
 		assert_eq!(inflate_counted(&d, 100).unwrap(), (b"hello hello hello".to_vec(), len));
@@ -771,16 +792,16 @@ mod tests {
 
 	#[test]
 	fn compresses() {
-		assert!(deflate(&vec![0; 1 << 20], Compression::Default).len() < 2_000);
+		assert!(deflate(&vec![0; 1 << 20], Level::DEFAULT).len() < 2_000);
 		let text = "the quick brown fox jumps over the lazy dog; ".repeat(400);
-		assert!(deflate(text.as_bytes(), Compression::Default).len() < 300);
+		assert!(deflate(text.as_bytes(), Level::DEFAULT).len() < 300);
 		let screen = screenish(300, 200);
-		let best = deflate(&screen, Compression::Best).len();
-		let fast = deflate(&screen, Compression::Fast).len();
+		let best = deflate(&screen, Level::new(9).unwrap()).len();
+		let fast = deflate(&screen, Level::new(1).unwrap()).len();
 		assert!(best <= fast && best < screen.len() / 10, "best {best}, fast {fast}, of {}", screen.len());
 		// Noise falls back to stored blocks: barely bigger than the input.
 		let n = noise(200_000, 1);
-		assert!(deflate(&n, Compression::Default).len() < n.len() + 100);
+		assert!(deflate(&n, Level::DEFAULT).len() < n.len() + 100);
 	}
 
 	#[test]
@@ -798,7 +819,7 @@ mod tests {
 
 	#[test]
 	fn rejects_bad_data() {
-		let d = deflate(b"hello hello hello", Compression::Default);
+		let d = deflate(b"hello hello hello", Level::DEFAULT);
 		assert_eq!(inflate(&d[..d.len() - 1], 100), Err(Error::CutShort { len: d.len() - 1 }));
 		assert_eq!(inflate(&[0x07], 100), Err(Error::corrupt(1, Fault::ReservedBlockType)));
 		assert_eq!(fault(inflate(&[0x01, 0x05, 0x00, 0xFA, 0xFE], 100)), Some(Fault::StoredLengthCheck));
@@ -929,10 +950,10 @@ mod tests {
 
 	#[test]
 	fn stops_at_the_limit() {
-		let z = deflate(&vec![0; 1 << 20], Compression::Default);
+		let z = deflate(&vec![0; 1 << 20], Level::DEFAULT);
 		assert_eq!(inflate(&z, 1000), Err(Error::TooLarge { limit: 1000 }));
 		assert_eq!(inflate(&z, 1 << 20).map(|v| v.len()), Ok(1 << 20));
-		let s = deflate(&noise(5000, 9), Compression::Default);
+		let s = deflate(&noise(5000, 9), Level::DEFAULT);
 		assert_eq!(inflate(&s, 4999), Err(Error::TooLarge { limit: 4999 }));
 	}
 
@@ -955,7 +976,7 @@ mod tests {
 			freq[b as usize] += 1;
 		}
 		assert!(code_lengths(&freq, 15).iter().any(|&l| u32::from(l) > crate::huffman::TABLE_BITS));
-		let raw = deflate(&data, Compression::Fast);
+		let raw = deflate(&data, Level::new(1).unwrap());
 		assert_eq!(inflate(&raw, data.len()).as_deref(), Ok(&data[..]));
 		// Cut anywhere, it's an error and never a panic.
 		for end in (0..raw.len()).step_by(97) {

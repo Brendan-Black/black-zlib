@@ -2,7 +2,7 @@
 //! as PNG stores its pixels.
 
 use crate::checksum::adler32;
-use crate::deflate::{Compression, deflate, inflate_into};
+use crate::deflate::{Level, deflate, inflate_into};
 use crate::{Check, Error, Fault, Result, Unsupported};
 
 /// CMF and FLG.
@@ -15,12 +15,12 @@ const MAX_CINFO: u8 = 7;
 const FDICT: u8 = 0x20;
 
 /// Compress `data` into a zlib stream.
-pub fn compress(data: &[u8], level: Compression) -> Vec<u8> {
-	// CMF 0x78: deflate with a 32 KiB window. FLG holds the level hint in its top two bits,
-	// and its low five bits make the pair a multiple of 31.
-	const CMF: u8 = 0x78;
-	let hint = level.zlib_hint() << 6;
-	let flg = hint + (31 - (u16::from(CMF) << 8 | u16::from(hint)) % 31) as u8 % 31;
+pub fn compress(data: &[u8], level: Level) -> Vec<u8> {
+	// CMF: deflate with a 32 KiB window. FLG: FLEVEL in its top two bits, no dictionary, and
+	// FCHECK in its low five bits, which make CMF × 256 + FLG a multiple of 31.
+	const CMF: u8 = MAX_CINFO << 4 | DEFLATE;
+	let flevel = level.flevel() << 6;
+	let flg = flevel + (31 - (u16::from(CMF) << 8 | u16::from(flevel)) % 31) as u8 % 31;
 	let mut out = vec![CMF, flg];
 	out.extend(deflate(data, level));
 	out.extend(adler32(data).to_be_bytes());
@@ -118,7 +118,7 @@ mod tests {
 
 	#[test]
 	fn rejects_bad_streams() {
-		let z = compress(b"hello hello hello", Compression::Default);
+		let z = compress(b"hello hello hello", Level::DEFAULT);
 		let n = z.len();
 		assert_eq!(decompress(&z[..n - 1], 100), Err(Error::CutShort { len: n - 1 }), "cut-off checksum");
 		assert_eq!(decompress(&z[..n - 4], 100), Err(Error::CutShort { len: n - 4 }), "no checksum");
@@ -137,7 +137,7 @@ mod tests {
 	#[test]
 	fn cut_anywhere_is_an_error() {
 		let data: Vec<u8> = (0..20_000u32).flat_map(|i| format!("{} ", i % 300).into_bytes()).collect();
-		for level in [Compression::Level(0), Compression::Level(1), Compression::Default, Compression::Level(9)] {
+		for level in [Level::new(0).unwrap(), Level::new(1).unwrap(), Level::DEFAULT, Level::new(9).unwrap()] {
 			let z = compress(&data, level);
 			for end in 0..z.len() {
 				match decompress(&z[..end], data.len()) {
@@ -151,7 +151,7 @@ mod tests {
 
 	#[test]
 	fn stops_at_the_limit() {
-		let z = compress(&vec![0; 1 << 20], Compression::Default);
+		let z = compress(&vec![0; 1 << 20], Level::DEFAULT);
 		assert_eq!(decompress(&z, 1000), Err(Error::TooLarge { limit: 1000 }));
 		assert_eq!(decompress(&z, 1 << 20).map(|v| v.len()), Ok(1 << 20));
 	}
@@ -159,8 +159,8 @@ mod tests {
 	#[test]
 	fn counts_the_whole_stream() {
 		// Two streams back to back, as objects sit in a git pack.
-		let a = compress(b"first object", Compression::Level(1));
-		let b = compress(&b"second ".repeat(100), Compression::Level(9));
+		let a = compress(b"first object", Level::new(1).unwrap());
+		let b = compress(&b"second ".repeat(100), Level::new(9).unwrap());
 		let both = [&a[..], &b[..]].concat();
 		let (out, used) = decompress_counted(&both, 100).unwrap();
 		assert_eq!((&out[..], used), (&b"first object"[..], a.len()));
@@ -168,14 +168,36 @@ mod tests {
 	}
 
 	#[test]
-	fn headers_carry_zlibs_level_hints() {
-		// zlib writes these first two bytes at levels 0 to 9.
-		let zlib = [0x01, 0x01, 0x5E, 0x5E, 0x5E, 0x5E, 0x9C, 0xDA, 0xDA, 0xDA];
-		for (n, flg) in zlib.into_iter().enumerate() {
-			assert_eq!(compress(b"", Compression::Level(n as u8))[..2], [0x78, flg], "level {n}");
+	fn headers_say_the_level_by_rfc_1950s_meanings() {
+		// FLEVEL: 0 quickest, 1 fast, 2 default, 3 smallest.
+		let flevels = [(-1, 2), (0, 0), (1, 0), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2), (7, 2), (8, 2), (9, 3)];
+		for (n, flevel) in flevels {
+			let z = compress(b"some data", Level::new(n).unwrap());
+			let (cmf, flg) = (z[0], z[1]);
+			assert_eq!(cmf, 0x78, "level {n}: deflate, 32 KiB window");
+			assert_eq!((u16::from(cmf) << 8 | u16::from(flg)) % 31, 0, "level {n}: FCHECK");
+			assert_eq!(flg & FDICT, 0, "level {n}: no dictionary");
+			assert_eq!(flg >> 6, flevel, "level {n}: FLEVEL");
 		}
-		assert_eq!(compress(b"", Compression::Fast)[1], 0x01);
-		assert_eq!(compress(b"", Compression::Default)[1], 0x9C);
-		assert_eq!(compress(b"", Compression::Best)[1], 0xDA);
+	}
+
+	#[test]
+	fn reads_every_flevel_and_window() {
+		let data = b"hello hello hello hello\n".repeat(50);
+		let body = &compress(&data, Level::DEFAULT)[2..];
+		for cinfo in 0..16u8 {
+			for flevel in 0..4u8 {
+				let cmf = cinfo << 4 | DEFLATE;
+				let top = flevel << 6;
+				let flg = top + (31 - (u16::from(cmf) << 8 | u16::from(top)) % 31) as u8 % 31;
+				let z = [&[cmf, flg][..], body].concat();
+				let got = decompress(&z, data.len());
+				if cinfo <= MAX_CINFO {
+					assert_eq!(got.as_ref(), Ok(&data), "CINFO {cinfo}, FLEVEL {flevel}");
+				} else {
+					assert_eq!(got, Err(Error::corrupt(0, Fault::WindowTooLarge)), "CINFO {cinfo}");
+				}
+			}
+		}
 	}
 }

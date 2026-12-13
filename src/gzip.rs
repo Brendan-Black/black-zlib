@@ -2,7 +2,7 @@
 //! files and HTTP's `Content-Encoding: gzip` use.
 
 use crate::checksum::crc32;
-use crate::deflate::{Compression, deflate, inflate_into};
+use crate::deflate::{Level, deflate, inflate_into};
 use crate::{Check, Error, Fault, Result};
 
 const MAGIC: [u8; 2] = [0x1F, 0x8B];
@@ -13,12 +13,14 @@ const FEXTRA: u8 = 0x04;
 const FNAME: u8 = 0x08;
 const FCOMMENT: u8 = 0x10;
 const RESERVED: u8 = 0xE0;
+/// OS: "unknown", the same on every platform.
+const UNKNOWN_OS: u8 = 255;
 
-/// Compress `data` into gzip data, with no file name and no time.
-pub fn compress(data: &[u8], level: Compression) -> Vec<u8> {
-	let xfl = level.gzip_xfl();
-	// Magic, deflate, no flags, no time, the level hint, "unknown" operating system.
-	let mut out = vec![MAGIC[0], MAGIC[1], DEFLATE, 0, 0, 0, 0, 0, xfl, 255];
+/// Compress `data` into one gzip member, with no optional fields and no time, so the same
+/// data always gives the same bytes.
+pub fn compress(data: &[u8], level: Level) -> Vec<u8> {
+	// ID1 ID2, CM, FLG (none), MTIME (0), XFL, OS.
+	let mut out = vec![MAGIC[0], MAGIC[1], DEFLATE, 0, 0, 0, 0, 0, level.xfl(), UNKNOWN_OS];
 	out.extend(deflate(data, level));
 	out.extend(crc32(data).to_le_bytes());
 	out.extend((data.len() as u32).to_le_bytes());
@@ -111,7 +113,7 @@ mod tests {
 		gz.extend(b"notes.txt\0");
 		gz.extend(b"a comment\0");
 		gz.extend((crc32(&gz) as u16).to_le_bytes());
-		let body = compress(b"hello", Compression::Default);
+		let body = compress(b"hello", Level::DEFAULT);
 		gz.extend(&body[10..]);
 		assert_eq!(decompress(&gz, 100).unwrap(), b"hello");
 		// A wrong header checksum is caught.
@@ -121,9 +123,20 @@ mod tests {
 	}
 
 	#[test]
+	fn headers_say_the_level_by_rfc_1952s_meanings() {
+		// XFL: 4 for the quickest levels, 2 for the smallest, 0 otherwise. No flags, no time,
+		// operating system 255 (unknown).
+		let xfls = [(-1, 0), (0, 4), (1, 4), (2, 0), (5, 0), (8, 0), (9, 2)];
+		for (n, xfl) in xfls {
+			let gz = compress(b"some data", Level::new(n).unwrap());
+			assert_eq!(gz[..10], [0x1F, 0x8B, DEFLATE, 0, 0, 0, 0, 0, xfl, 255], "level {n}");
+		}
+	}
+
+	#[test]
 	fn reads_members_one_after_another() {
-		let mut gz = compress(b"hello ", Compression::Fast);
-		gz.extend(compress(b"world", Compression::Best));
+		let mut gz = compress(b"hello ", Level::new(1).unwrap());
+		gz.extend(compress(b"world", Level::new(9).unwrap()));
 		assert_eq!(decompress(&gz, 100).unwrap(), b"hello world");
 		// The limit counts every member together.
 		assert_eq!(decompress(&gz, 8), Err(Error::TooLarge { limit: 8 }));
@@ -134,7 +147,7 @@ mod tests {
 
 	#[test]
 	fn rejects_bad_data() {
-		let gz = compress(b"hello hello hello", Compression::Default);
+		let gz = compress(b"hello hello hello", Level::DEFAULT);
 		let n = gz.len();
 		assert_eq!(decompress(&gz[..n - 1], 100), Err(Error::CutShort { len: n - 1 }), "cut-off length");
 		assert_eq!(decompress(&gz[..5], 100), Err(Error::CutShort { len: 5 }), "cut-off header");

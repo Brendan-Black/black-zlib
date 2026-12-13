@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use black_zlib::{Compression, gzip};
+use black_zlib::{Level, gzip};
 
 fn gzip_tool(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
 	let mut child = Command::new("gzip").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
@@ -58,9 +58,9 @@ fn gzip_reads_ours() {
 		return;
 	}
 	for data in samples() {
-		for level in [Compression::Fast, Compression::Default, Compression::Best] {
-			let back = gzip_tool(&["-dc"], &gzip::compress(&data, level)).unwrap();
-			assert!(back == data, "{} bytes at {level:?}", data.len());
+		for n in -1..=9 {
+			let back = gzip_tool(&["-dc"], &gzip::compress(&data, Level::new(n).unwrap())).unwrap();
+			assert!(back == data, "{} bytes at level {n}", data.len());
 		}
 	}
 }
