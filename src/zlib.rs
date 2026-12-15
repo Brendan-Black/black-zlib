@@ -1,8 +1,12 @@
 //! zlib streams (RFC 1950): deflate data with a two-byte header and an Adler-32 checksum,
 //! as PNG stores its pixels.
 
-use crate::checksum::adler32;
-use crate::deflate::{Level, deflate, inflate_into};
+use std::fmt;
+
+use crate::bits::{BitReader, Held};
+use crate::checksum::{adler32, adler32_update};
+use crate::deflate::{Deflater, Level, MAX_DISTANCE, deflate};
+use crate::inflate::{Bounds, FIRST_RESERVE, Inflater, Stopped, inflate_into};
 use crate::{Check, Error, Fault, Result, Unsupported};
 
 /// CMF and FLG.
@@ -14,17 +18,68 @@ const MAX_CINFO: u8 = 7;
 /// The FLG bit that says a preset dictionary is needed.
 const FDICT: u8 = 0x20;
 
-/// Compress `data` into a zlib stream.
-pub fn compress(data: &[u8], level: Level) -> Vec<u8> {
-	// CMF: deflate with a 32 KiB window. FLG: FLEVEL in its top two bits, no dictionary, and
-	// FCHECK in its low five bits, which make CMF × 256 + FLG a multiple of 31.
+/// CMF: deflate with a 32 KiB window. FLG: FLEVEL in its top two bits, no dictionary, and
+/// FCHECK in its low five bits, which make CMF × 256 + FLG a multiple of 31.
+fn header(level: Level) -> [u8; HEADER_LEN] {
 	const CMF: u8 = MAX_CINFO << 4 | DEFLATE;
 	let flevel = level.flevel() << 6;
 	let flg = flevel + (31 - (u16::from(CMF) << 8 | u16::from(flevel)) % 31) as u8 % 31;
-	let mut out = vec![CMF, flg];
+	[CMF, flg]
+}
+
+/// Compress `data` into a zlib stream.
+pub fn compress(data: &[u8], level: Level) -> Vec<u8> {
+	let mut out = header(level).to_vec();
 	out.extend(deflate(data, level));
 	out.extend(adler32(data).to_be_bytes());
 	out
+}
+
+/// Makes a zlib stream from data that comes a piece at a time. However the data is cut into
+/// pieces, the stream is byte for byte what [`compress`] makes of it whole.
+///
+/// Holds at most a few hundred kilobytes of the data, whatever its size.
+///
+/// ```
+/// use black_zlib::{Level, zlib};
+///
+/// let mut stream = Vec::new();
+/// let mut compressor = zlib::Compressor::new(Level::DEFAULT);
+/// for piece in [&b"hello "[..], b"hello ", b"hello"] {
+///     compressor.feed(piece, &mut stream);
+/// }
+/// compressor.finish(&mut stream);
+/// assert_eq!(stream, zlib::compress(b"hello hello hello", Level::DEFAULT));
+/// ```
+pub struct Compressor {
+	deflater: Deflater,
+	/// Of the data so far.
+	adler: u32,
+}
+
+impl Compressor {
+	pub fn new(level: Level) -> Compressor {
+		Compressor { deflater: Deflater::new(level, &header(level)), adler: adler32(&[]) }
+	}
+
+	/// Take in the next `data`, appending to `out` the part of the stream that is ready, which may
+	/// be none of it: blocks are written whole.
+	pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
+		self.adler = adler32_update(self.adler, data);
+		self.deflater.feed(data, out);
+	}
+
+	/// End the data, appending the rest of the stream to `out`.
+	pub fn finish(self, out: &mut Vec<u8>) {
+		self.deflater.finish(out);
+		out.extend(self.adler.to_be_bytes());
+	}
+}
+
+impl fmt::Debug for Compressor {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Compressor").finish_non_exhaustive()
+	}
 }
 
 /// Decompress a zlib stream, refusing to produce more than `max_len` bytes. Checks the
@@ -60,6 +115,200 @@ pub fn decompress_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec
 	let mut out = Vec::new();
 	inflate_into(data, HEADER_LEN, &mut out, max_len, want)?;
 	Ok(out)
+}
+
+/// How far back a repeat may reach: what must be kept of the output already given.
+const WINDOW: usize = MAX_DISTANCE;
+/// About the most output one [`Decompressor::feed`] gives: it may pass this by one repeat.
+const OUTPUT_PIECE: usize = 1 << 16;
+
+/// Decompresses a zlib stream that comes a piece at a time, giving its output a piece at a time.
+///
+/// However the stream is cut into pieces, the output, the count of input used, and any error are
+/// those of [`decompress_counted`] on the whole. An error comes only after all the output before
+/// the damage. Memory stays under 200 KiB or so whatever the stream holds: a piece of input that
+/// expands to more is taken in several calls.
+///
+/// ```
+/// use black_zlib::{Level, zlib, zlib::Status};
+///
+/// let mut arriving = zlib::compress(b"hello hello hello", Level::DEFAULT);
+/// arriving.extend(b"what follows");
+/// let mut data = Vec::new();
+/// let mut decompressor = zlib::Decompressor::new(1 << 20);
+/// let mut pieces = arriving.chunks(10);
+/// let mut input = pieces.next().unwrap_or_default();
+/// let rest = loop {
+///     let piece = decompressor.feed(input)?;
+///     data.extend_from_slice(piece.output);
+///     input = &input[piece.used..];
+///     match piece.status {
+///         Status::HasMore => {}
+///         Status::NeedsInput => match pieces.next() {
+///             Some(next) => input = next,
+///             None => decompressor.finish()?,
+///         },
+///         Status::Ended => break input,
+///     }
+/// };
+/// assert_eq!(data, b"hello hello hello");
+/// assert!(b"what follows".starts_with(rest));
+/// # Ok::<(), black_zlib::Error>(())
+/// ```
+pub struct Decompressor {
+	phase: Phase,
+	inflater: Inflater,
+	/// Bits of the stream taken and not yet read.
+	held: Held,
+	/// How many bytes of the stream have been taken.
+	taken: usize,
+	/// The last of the output: at least [`WINDOW`] bytes of it, if there were as many.
+	out: Vec<u8>,
+	/// How much output came before `out`.
+	dropped: usize,
+	/// Of the output so far.
+	adler: u32,
+	max_len: usize,
+	/// Damage already met: every call from then on gives it.
+	failed: Option<Error>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+	Header,
+	Body,
+	Checksum,
+	Ended,
+}
+
+/// What one [`Decompressor::feed`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece<'a> {
+	/// The stream's next output; may be empty.
+	pub output: &'a [u8],
+	/// How many bytes of the input given were used.
+	pub used: usize,
+	pub status: Status,
+}
+
+/// What a [`Decompressor`] can do next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+	/// All the input given was used, and the stream goes on: feed what comes next, or say that
+	/// nothing does with [`Decompressor::finish`].
+	NeedsInput,
+	/// There is more to come from the input already given: feed the part not used, even when that
+	/// is nothing.
+	HasMore,
+	/// The stream ended, checksum and all, and the checksum matched. Input not used follows it.
+	Ended,
+}
+
+impl Decompressor {
+	/// A decompressor for one stream, refusing to produce more than `max_len` bytes in all.
+	pub fn new(max_len: usize) -> Decompressor {
+		Decompressor {
+			phase: Phase::Header,
+			inflater: Inflater::new(),
+			held: Held::default(),
+			taken: 0,
+			out: Vec::new(),
+			dropped: 0,
+			adler: adler32(&[]),
+			max_len,
+			failed: None,
+		}
+	}
+
+	/// Decompress what `input`, the stream's next bytes, holds. After an error, every call gives
+	/// the same one.
+	pub fn feed(&mut self, input: &[u8]) -> Result<Piece<'_>> {
+		if let Some(error) = &self.failed {
+			return Err(error.clone());
+		}
+		if self.out.len() > WINDOW + OUTPUT_PIECE {
+			let old = self.out.len() - WINDOW;
+			self.out.drain(..old);
+			self.dropped += old;
+		}
+		let start = self.out.len();
+		let mut r = BitReader::resume(input, self.taken, self.held);
+		let advanced = self.advance(&mut r);
+		let (held, used) = if matches!(advanced, Err(Error::CutShort { .. })) { r.suspend_for_more() } else { r.suspend() };
+		self.held = held;
+		self.taken += used;
+		let status = match advanced {
+			Ok(status) => status,
+			Err(Error::CutShort { .. }) => Status::NeedsInput,
+			Err(error) => {
+				self.failed = Some(error.clone());
+				if self.out.len() == start {
+					return Err(error);
+				}
+				Status::HasMore
+			}
+		};
+		Ok(Piece { output: &self.out[start..], used, status })
+	}
+
+	/// Say that the input is over: [`Error::CutShort`] unless the stream ended.
+	pub fn finish(&self) -> Result<()> {
+		match (&self.failed, self.phase) {
+			(Some(error), _) => Err(error.clone()),
+			(None, Phase::Ended) => Ok(()),
+			(None, _) => Err(Error::CutShort { len: self.taken }),
+		}
+	}
+
+	/// How many bytes of the stream have been used in all: once it has ended, its length. After an
+	/// error, what it took to find the damage, so that the next byte is the first not looked at.
+	pub fn used(&self) -> usize {
+		self.taken
+	}
+
+	/// Go on from where the last input stopped. [`Error::CutShort`] means this one ran out.
+	fn advance(&mut self, r: &mut BitReader) -> Result<Status> {
+		loop {
+			match self.phase {
+				Phase::Header => {
+					let bytes = r.step(|r| Ok([r.bits(8)? as u8, r.bits(8)? as u8]))?;
+					check_header(&bytes)?;
+					self.out.reserve(self.max_len.min(FIRST_RESERVE));
+					self.phase = Phase::Body;
+				}
+				Phase::Body => {
+					let start = self.out.len();
+					let bounds = Bounds { max_len: self.max_len - self.dropped, stop: start + OUTPUT_PIECE };
+					let ran = self.inflater.run(r, &mut self.out, bounds);
+					self.adler = adler32_update(self.adler, &self.out[start..]);
+					match ran {
+						Ok(Stopped::Full) => return Ok(Status::HasMore),
+						Ok(Stopped::Ended) => {
+							r.align();
+							self.phase = Phase::Checksum;
+						}
+						Err(Error::TooLarge { .. }) => return Err(Error::TooLarge { limit: self.max_len }),
+						Err(error) => return Err(error),
+					}
+				}
+				Phase::Checksum => {
+					// Big-endian, though bits are read from the low end.
+					let stored = r.bits(32)?.swap_bytes();
+					if stored != self.adler {
+						return Err(Error::Mismatch { check: Check::Adler32, stored, computed: self.adler });
+					}
+					self.phase = Phase::Ended;
+				}
+				Phase::Ended => return Ok(Status::Ended),
+			}
+		}
+	}
+}
+
+impl fmt::Debug for Decompressor {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Decompressor").field("used", &self.taken).field("max_len", &self.max_len).field("failed", &self.failed).finish_non_exhaustive()
+	}
 }
 
 /// That `data` starts with a zlib header this can decompress.

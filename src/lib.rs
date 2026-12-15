@@ -26,6 +26,7 @@ pub mod deflate;
 mod error;
 pub mod gzip;
 mod huffman;
+mod inflate;
 pub mod zlib;
 
 pub use deflate::Level;

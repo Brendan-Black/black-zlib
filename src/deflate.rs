@@ -5,10 +5,11 @@
 //! codes built for that block, with the fixed codes, or stored as is. [`inflate`] reads any
 //! valid deflate data, up to a size limit the caller sets.
 
-use crate::bits::{BitReader, BitWriter};
-use crate::error::Fault;
-use crate::huffman::{CodeKind, Decoder, Shape};
-use crate::{Error, Result};
+use crate::bits::BitWriter;
+
+use crate::Result;
+use crate::huffman::Shape;
+use crate::inflate::inflate_into;
 
 /// How hard [`deflate`] (and the zlib and gzip `compress` functions) look for repeats: a
 /// level on the scale git's `core.compression` uses, or the default.
@@ -127,20 +128,22 @@ pub(crate) const LEVELS: [Search; 9] = {
 
 // ---------- the format's tables ----------
 
-const LENGTH_FIRST: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-const LENGTH_EXTRA_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-const DISTANCE_FIRST: [u16; 30] =
+pub(crate) const LENGTH_FIRST: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub(crate) const LENGTH_EXTRA_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub(crate) const DISTANCE_FIRST: [u16; 30] =
 	[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-const DISTANCE_EXTRA_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+pub(crate) const DISTANCE_EXTRA_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 /// The order code-length code lengths are sent in.
-const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+pub(crate) const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
-const END_OF_BLOCK: usize = 256;
+pub(crate) const END_OF_BLOCK: usize = 256;
 const SHORTEST_MATCH: usize = 3;
 const LONGEST_MATCH: usize = 258;
-const MAX_DISTANCE: usize = 32768;
+pub(crate) const MAX_DISTANCE: usize = 32768;
+/// The most bytes one stored block holds: LEN is 16 bits.
+const LONGEST_STORED: usize = 0xFFFF;
 
-fn fixed_literal_lengths() -> [u8; 288] {
+pub(crate) fn fixed_literal_lengths() -> [u8; 288] {
 	let mut l = [8u8; 288];
 	l[144..256].fill(9);
 	l[256..280].fill(7);
@@ -148,12 +151,12 @@ fn fixed_literal_lengths() -> [u8; 288] {
 }
 
 /// Every fixed distance code is 5 bits long.
-const FIXED_DISTANCE_LENGTH: u8 = 5;
+pub(crate) const FIXED_DISTANCE_LENGTH: u8 = 5;
 const FIXED_DISTANCE_LENGTHS: [u8; 30] = [FIXED_DISTANCE_LENGTH; 30];
 /// Literal/length symbols that can occur (286 and 287 never do), and distance symbols (30
 /// and 31 never do).
-const LITERAL_SYMBOLS: usize = 286;
-const DISTANCE_SYMBOLS: usize = 30;
+pub(crate) const LITERAL_SYMBOLS: usize = 286;
+pub(crate) const DISTANCE_SYMBOLS: usize = 30;
 
 // ---------- compression ----------
 
@@ -189,46 +192,215 @@ pub fn deflate(data: &[u8], level: Level) -> Vec<u8> {
 /// Compress `data` by searching for repeats as `search` says.
 pub(crate) fn deflate_with(data: &[u8], search: Search) -> Vec<u8> {
 	let mut w = BitWriter::default();
-	let mut m = Matcher::new(data, search);
-	let mut syms = Vec::with_capacity(BLOCK_SYMBOLS.min(data.len() + 1));
-	let mut block_start = 0;
-	let mut i = 0;
-	// The match found at `i` one step early, while deciding whether to defer.
-	let mut found_ahead = None;
-	while i < data.len() {
-		let (len, dist) = found_ahead.take().unwrap_or_else(|| m.find(i));
-		m.insert(i);
-		if len < SHORTEST_MATCH {
-			syms.push(Symbol::literal(data[i]));
-			i += 1;
-		} else {
-			// Deferring: if the next position starts a longer match, take this byte as a
-			// literal instead.
-			let ahead = if search.defer_limit.is_some_and(|limit| len < limit) { Some(m.find(i + 1)) } else { None };
-			if let Some(ahead) = ahead.filter(|a| a.0 > len) {
-				syms.push(Symbol::literal(data[i]));
-				i += 1;
-				found_ahead = Some(ahead);
-			} else {
-				syms.push(Symbol { len: len as u16, dist: dist as u16 });
-				if len <= search.index_limit {
-					for k in i + 1..i + len {
-						m.insert(k);
-					}
+	Searcher::new(search, data.len()).run(&mut w, Span { bytes: data, start: 0 }, Extent::End);
+	w.finish()
+}
+
+/// Raw deflate data made a piece of input at a time. Fed in any pieces, it's byte for byte what
+/// [`deflate`] makes of them together.
+pub(crate) struct Deflater {
+	method: Method,
+	w: BitWriter,
+	/// Input not yet compressed, after what repeats may still reach back to.
+	kept: Vec<u8>,
+	/// Where `kept` starts in the whole input.
+	start: usize,
+}
+
+enum Method {
+	Store,
+	Search {
+		search: Search,
+		/// Made once there's enough input to say how big its hash table would be for all of it.
+		searcher: Option<Box<Searcher>>,
+	},
+}
+
+/// How much input a [`Deflater`] takes in before compressing what it can.
+const INPUT_PIECE: usize = 1 << 16;
+/// How much input no longer needed a [`Deflater`] lets build up before moving the rest down.
+const MOST_DEAD: usize = 1 << 17;
+
+impl Deflater {
+	/// A deflater whose output starts with `header`.
+	pub(crate) fn new(level: Level, header: &[u8]) -> Deflater {
+		let method = match level.search() {
+			None => Method::Store,
+			Some(search) => Method::Search { search, searcher: None },
+		};
+		let mut w = BitWriter::default();
+		w.bytes(header);
+		Deflater { method, w, kept: Vec::new(), start: 0 }
+	}
+
+	/// Take in `input`, appending to `out` whatever whole blocks are ready.
+	pub(crate) fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+		for piece in input.chunks(INPUT_PIECE) {
+			self.kept.extend_from_slice(piece);
+			self.compress_ready();
+		}
+		self.w.give(out);
+	}
+
+	/// Compress the input that doesn't depend on what follows it, and let go of what is done with.
+	fn compress_ready(&mut self) {
+		match &mut self.method {
+			Method::Store => {
+				// A full block is known not to be the last only once there's more.
+				let blocks = self.kept.len().saturating_sub(1) / LONGEST_STORED;
+				if blocks > 0 {
+					let ready = blocks * LONGEST_STORED;
+					write_stored(&mut self.w, &self.kept[..ready], false);
+					self.kept.drain(..ready);
 				}
-				i += len;
+			}
+			Method::Search { search, searcher } => {
+				let searcher = match searcher {
+					Some(searcher) => searcher,
+					// From here on the tables are as big as they get, whatever else comes.
+					None if self.kept.len() >= 1 << (MAX_BUCKET_BITS - 1) => searcher.insert(Box::new(Searcher::new(*search, MAX_DISTANCE))),
+					None => return,
+				};
+				searcher.run(&mut self.w, Span { bytes: &self.kept, start: self.start }, Extent::MoreToCome);
+				let dead = searcher.needs_from() - self.start;
+				if dead >= MOST_DEAD {
+					self.kept.drain(..dead);
+					self.start += dead;
+				}
 			}
 		}
-		if syms.len() >= BLOCK_SYMBOLS {
-			write_block(&mut w, &syms, &data[block_start..i], i == data.len());
-			syms.clear();
-			block_start = i;
+	}
+
+	/// End the input, appending the rest of the deflate data to `out`.
+	pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
+		match self.method {
+			Method::Store => write_stored(&mut self.w, &self.kept, true),
+			Method::Search { search, searcher } => {
+				let mut searcher = searcher.unwrap_or_else(|| Box::new(Searcher::new(search, self.kept.len())));
+				searcher.run(&mut self.w, Span { bytes: &self.kept, start: self.start }, Extent::End);
+			}
+		}
+		self.w.align();
+		self.w.give(out);
+	}
+}
+
+/// Part of the input: `bytes`, which start at position `start` of the whole.
+#[derive(Clone, Copy)]
+struct Span<'a> {
+	bytes: &'a [u8],
+	start: usize,
+}
+
+impl Span<'_> {
+	fn end(&self) -> usize {
+		self.start + self.bytes.len()
+	}
+}
+
+/// Whether a [`Span`] reaches the end of the input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+	End,
+	MoreToCome,
+}
+
+/// How many bytes from a position on decide what it's compressed as: a match there, or one a
+/// byte later when deferring, and the bytes hashed at each position inside it.
+const LOOKAHEAD: usize = 1 + LONGEST_MATCH + SHORTEST_MATCH;
+
+/// Past this many bytes a block is never stored: its symbols with the fixed codes take at most
+/// 9 bits for a literal, and for a repeat 8 + 5 (length) and 5 + 13 (distance).
+const LONGEST_WORTH_STORING: usize = {
+	const MOST_REPEAT_BITS: usize = 8 + 5 + 5 + 13;
+	(3 + BLOCK_SYMBOLS * MOST_REPEAT_BITS + 7).div_ceil(8)
+};
+
+/// The search for repeats through the input, and the block being made of them. Positions count
+/// from the start of the whole input.
+struct Searcher {
+	search: Search,
+	matcher: Matcher,
+	/// The block's symbols so far.
+	syms: Vec<Symbol>,
+	block_start: usize,
+	/// The next position to compress.
+	at: usize,
+	/// The match found at `at` one step early, while deciding whether to defer.
+	found_ahead: Option<(usize, usize)>,
+}
+
+impl Searcher {
+	/// A searcher for `len` bytes of input.
+	fn new(search: Search, len: usize) -> Searcher {
+		let syms = Vec::with_capacity(BLOCK_SYMBOLS.min(len + 1));
+		Searcher { search, matcher: Matcher::new(len, search), syms, block_start: 0, at: 0, found_ahead: None }
+	}
+
+	/// The first position of the input that may still be read: what repeats reach back to, and
+	/// the current block while it may yet be stored.
+	fn needs_from(&self) -> usize {
+		let window = self.at.saturating_sub(MAX_DISTANCE);
+		if self.at - self.block_start > LONGEST_WORTH_STORING { window } else { window.min(self.block_start) }
+	}
+
+	/// Compress `span` from where the last call stopped: to its end when that's the input's, else
+	/// as far as bytes yet to come can't change. `span` holds everything from `needs_from` on.
+	fn run(&mut self, w: &mut BitWriter, span: Span, extent: Extent) {
+		let Searcher { search, matcher: m, syms, block_start, found_ahead, .. } = self;
+		let Span { bytes, start } = span;
+		let end = span.end();
+		let stop = if extent == Extent::End { end } else { (end + 1).saturating_sub(LOOKAHEAD) };
+		let mut i = self.at;
+		while i < stop {
+			let (len, dist) = found_ahead.take().unwrap_or_else(|| m.find(&span, i));
+			m.insert(&span, i);
+			if len < SHORTEST_MATCH {
+				syms.push(Symbol::literal(bytes[i - start]));
+				i += 1;
+			} else {
+				// Deferring: if the next position starts a longer match, take this byte as a
+				// literal instead.
+				let ahead = if search.defer_limit.is_some_and(|limit| len < limit) { Some(m.find(&span, i + 1)) } else { None };
+				if let Some(ahead) = ahead.filter(|a| a.0 > len) {
+					syms.push(Symbol::literal(bytes[i - start]));
+					i += 1;
+					*found_ahead = Some(ahead);
+				} else {
+					syms.push(Symbol { len: len as u16, dist: dist as u16 });
+					if len <= search.index_limit {
+						for k in i + 1..i + len {
+							m.insert(&span, k);
+						}
+					}
+					i += len;
+				}
+			}
+			if syms.len() >= BLOCK_SYMBOLS {
+				write_block(w, syms, Raw::of(span, *block_start, i), i == end);
+				syms.clear();
+				*block_start = i;
+			}
+		}
+		self.at = i;
+		if extent == Extent::End && (!syms.is_empty() || end == 0) {
+			write_block(w, syms, Raw::of(span, *block_start, end), true);
 		}
 	}
-	if !syms.is_empty() || data.is_empty() {
-		write_block(&mut w, &syms, &data[block_start..], true);
+}
+
+/// The input bytes of a block.
+#[derive(Clone, Copy)]
+struct Raw<'a> {
+	len: usize,
+	/// `None` once there are too many to be worth storing, and they were let go.
+	bytes: Option<&'a [u8]>,
+}
+
+impl<'a> Raw<'a> {
+	fn of(span: Span<'a>, from: usize, to: usize) -> Raw<'a> {
+		Raw { len: to - from, bytes: from.checked_sub(span.start).map(|at| &span.bytes[at..to - span.start]) }
 	}
-	w.finish()
 }
 
 /// The hash table's size, as a power of two: big enough that positions rarely share a
@@ -239,8 +411,7 @@ const MIN_BUCKET_BITS: u32 = 8;
 /// Finds earlier occurrences of the bytes at a position, through chains of positions that
 /// share a hash of their first three bytes. Positions are stored plus one, so that 0 (the
 /// value a new table starts with) means none.
-struct Matcher<'a> {
-	data: &'a [u8],
+struct Matcher {
 	/// By hash: the latest position with it.
 	latest: Vec<usize>,
 	/// By position modulo the window: the position before it with the same hash.
@@ -249,22 +420,25 @@ struct Matcher<'a> {
 	search: Search,
 }
 
-impl<'a> Matcher<'a> {
-	fn new(data: &'a [u8], search: Search) -> Self {
-		let bucket_bits = (usize::BITS - data.len().leading_zeros()).clamp(MIN_BUCKET_BITS, MAX_BUCKET_BITS);
-		let window = MAX_DISTANCE.min(data.len().next_power_of_two());
-		Matcher { data, latest: vec![0; 1 << bucket_bits], earlier: vec![0; window], bucket_bits, search }
+impl Matcher {
+	/// A matcher for `len` bytes of input.
+	fn new(len: usize, search: Search) -> Self {
+		let bucket_bits = (usize::BITS - len.leading_zeros()).clamp(MIN_BUCKET_BITS, MAX_BUCKET_BITS);
+		let window = MAX_DISTANCE.min(len.next_power_of_two());
+		Matcher { latest: vec![0; 1 << bucket_bits], earlier: vec![0; window], bucket_bits, search }
 	}
 
-	fn hash(&self, i: usize) -> usize {
-		let d = self.data;
-		let v = (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32;
+	/// The hash of the three bytes at `at` of `d`.
+	#[inline]
+	fn hash(&self, d: &[u8], at: usize) -> usize {
+		let v = (d[at] as u32) << 16 | (d[at + 1] as u32) << 8 | d[at + 2] as u32;
 		(v.wrapping_mul(0x9E37_79B1) >> (32 - self.bucket_bits)) as usize
 	}
 
-	fn insert(&mut self, i: usize) {
-		if i + SHORTEST_MATCH <= self.data.len() {
-			let h = self.hash(i);
+	#[inline]
+	fn insert(&mut self, span: &Span, i: usize) {
+		if i + SHORTEST_MATCH <= span.end() {
+			let h = self.hash(span.bytes, i - span.start);
 			let slot = i & (self.earlier.len() - 1);
 			self.earlier[slot] = self.latest[h];
 			self.latest[h] = i + 1;
@@ -272,15 +446,16 @@ impl<'a> Matcher<'a> {
 	}
 
 	/// The longest earlier match for the bytes at `i` as (length, distance), or length 0.
-	fn find(&self, i: usize) -> (usize, usize) {
-		let d = self.data;
-		if i + SHORTEST_MATCH > d.len() {
+	fn find(&self, span: &Span, i: usize) -> (usize, usize) {
+		if i + SHORTEST_MATCH > span.end() {
 			return (0, 0);
 		}
-		let max_len = LONGEST_MATCH.min(d.len() - i);
+		let d = span.bytes;
+		let here = i - span.start;
+		let max_len = LONGEST_MATCH.min(d.len() - here);
 		let stop = self.search.stop_length.min(max_len);
 		let (mut best_len, mut best_dist) = (0, 0);
-		let mut next = self.latest[self.hash(i)];
+		let mut next = self.latest[self.hash(d, here)];
 		let mut tries = self.search.depth;
 		while next != 0 && tries > 0 {
 			let cand = next - 1;
@@ -288,10 +463,11 @@ impl<'a> Matcher<'a> {
 				break;
 			}
 			tries -= 1;
+			let there = cand - span.start;
 			// Only a candidate that beats the best so far is worth comparing in full.
 			let probe = best_len.min(max_len - 1);
-			if d[cand + probe] == d[i + probe] {
-				let len = common_length(&d[cand..], &d[i..], max_len);
+			if d[there + probe] == d[here + probe] {
+				let len = common_length(&d[there..], &d[here..], max_len);
 				if len > best_len {
 					(best_len, best_dist) = (len, i - cand);
 					if len >= stop {
@@ -371,8 +547,8 @@ fn dist_code(dist: usize) -> usize {
 	if dist <= 256 { DISTANCE_CODES[dist - 1] as usize } else { DISTANCE_CODES[256 + ((dist - 1) >> 7)] as usize }
 }
 
-/// Write one block covering `raw` (the input bytes its `syms` encode), whichever way is smallest.
-fn write_block(w: &mut BitWriter, syms: &[Symbol], raw: &[u8], last: bool) {
+/// Write one block of `syms`, which encode the input bytes `raw`, whichever way is smallest.
+fn write_block(w: &mut BitWriter, syms: &[Symbol], raw: Raw, last: bool) {
 	let mut lit_freq = [0u32; 286];
 	let mut dist_freq = [0u32; 30];
 	for s in syms {
@@ -392,9 +568,10 @@ fn write_block(w: &mut BitWriter, syms: &[Symbol], raw: &[u8], last: bool) {
 	let fixed_lit = fixed_literal_lengths();
 	let fixed_bits = 3 + data_bits(syms, &fixed_lit, &FIXED_DISTANCE_LENGTHS);
 	// Each stored chunk: 3 header bits, up to 7 bits of padding, LEN and NLEN, the bytes.
-	let stored_bits = raw.len().div_ceil(65535).max(1) * (3 + 7 + 32) + raw.len() * 8;
+	let stored_bits = raw.len.div_ceil(LONGEST_STORED).max(1) * (3 + 7 + 32) + raw.len * 8;
 
 	if stored_bits < dynamic_bits.min(fixed_bits) {
+		let raw = raw.bytes.expect("a block too long to store is never smallest stored");
 		write_stored(w, raw, last);
 	} else if fixed_bits <= dynamic_bits {
 		w.bits(last as u32, 1);
@@ -408,9 +585,9 @@ fn write_block(w: &mut BitWriter, syms: &[Symbol], raw: &[u8], last: bool) {
 	}
 }
 
-/// Write `raw` as stored blocks of up to 65535 bytes each (one empty block if it's empty).
+/// Write `raw` as stored blocks of up to [`LONGEST_STORED`] bytes each (one empty block if it's empty).
 fn write_stored(w: &mut BitWriter, raw: &[u8], last: bool) {
-	let chunks: Vec<&[u8]> = if raw.is_empty() { vec![raw] } else { raw.chunks(65535).collect() };
+	let chunks: Vec<&[u8]> = if raw.is_empty() { vec![raw] } else { raw.chunks(LONGEST_STORED).collect() };
 	for (k, chunk) in chunks.iter().enumerate() {
 		w.bits((last && k == chunks.len() - 1) as u32, 1);
 		w.bits(0, 2);
@@ -641,160 +818,6 @@ pub fn inflate_prefix(data: &[u8], want: usize, max_len: usize) -> Result<Vec<u8
 	Ok(out)
 }
 
-/// How much output to make room for at the start: all of it when the limit is the size the
-/// caller expects (as a git pack's entries give it), and no more than this when it's only a
-/// bound.
-const FIRST_RESERVE: usize = 1 << 16;
-
-/// Decompress the deflate data starting at byte `start` of `data`, appending to `out`, until
-/// the final block ends or `out` holds at least `stop` bytes. `out` may never hold more than
-/// `max_len` bytes. Gives the position just past the input read; errors give positions in
-/// `data`.
-pub(crate) fn inflate_into(data: &[u8], start: usize, out: &mut Vec<u8>, max_len: usize, stop: usize) -> Result<usize> {
-	let mut r = BitReader::new(data, start);
-	out.reserve(max_len.min(stop).saturating_sub(out.len()).min(FIRST_RESERVE));
-	loop {
-		let last = r.bits(1)? == 1;
-		match r.bits(2)? {
-			0 => {
-				r.align();
-				let len = r.u16_le()?;
-				if r.u16_le()? != !len {
-					return Err(Error::corrupt(r.used() - 4, Fault::StoredLengthCheck));
-				}
-				// What is present of a block cut short still counts toward a prefix: only a cut before
-				// `stop` bytes are out is cut short.
-				let bytes = r.take_up_to(len as usize);
-				if bytes.len() < len as usize && out.len() + bytes.len() < stop {
-					return Err(r.cut_short());
-				}
-				if out.len() + bytes.len() > max_len {
-					return Err(Error::TooLarge { limit: max_len });
-				}
-				out.extend_from_slice(bytes);
-			}
-			1 => {
-				let (lit, dist) = fixed_codes();
-				inflate_block(&mut r, out, lit, dist, max_len, stop)?;
-			}
-			2 => {
-				let (lit, dist) = read_dynamic_codes(&mut r)?;
-				inflate_block(&mut r, out, &lit, &dist, max_len, stop)?;
-			}
-			_ => return Err(Error::corrupt(r.used(), Fault::ReservedBlockType)),
-		}
-		if last || out.len() >= stop {
-			return Ok(r.used());
-		}
-	}
-}
-
-/// The fixed codes, built once. The distance code has all 32 symbols so that it's complete;
-/// 30 and 31 decode, and are refused as symbols.
-fn fixed_codes() -> (&'static Decoder, &'static Decoder) {
-	static FIXED: std::sync::OnceLock<(Decoder, Decoder)> = std::sync::OnceLock::new();
-	let (lit, dist) = FIXED.get_or_init(|| {
-		let lit = Decoder::new(&fixed_literal_lengths(), CodeKind::Literals).expect("the fixed literal/length code is complete");
-		let dist = Decoder::new(&[FIXED_DISTANCE_LENGTH; 32], CodeKind::Distances).expect("the fixed distance code is complete");
-		(lit, dist)
-	});
-	(lit, dist)
-}
-
-/// A dynamic block's header (RFC 1951 §3.2.7): its two codes.
-fn read_dynamic_codes(r: &mut BitReader) -> Result<(Decoder, Decoder)> {
-	let hlit = r.bits(5)? as usize + 257;
-	let hdist = r.bits(5)? as usize + 1;
-	let hclen = r.bits(4)? as usize + 4;
-	if hlit > LITERAL_SYMBOLS || hdist > DISTANCE_SYMBOLS {
-		return Err(Error::corrupt(r.used(), Fault::TooManyCodes));
-	}
-	let mut cl_lens = [0u8; 19];
-	for &s in &CODE_LENGTH_ORDER[..hclen] {
-		cl_lens[s] = r.bits(3)? as u8;
-	}
-	let cl = Decoder::new(&cl_lens, CodeKind::CodeLengths).map_err(|f| Error::corrupt(r.used(), f))?;
-	let mut lens = [0u8; LITERAL_SYMBOLS + DISTANCE_SYMBOLS];
-	let lens = &mut lens[..hlit + hdist];
-	let mut i = 0;
-	while i < lens.len() {
-		let sym = cl.decode(r)?;
-		let (value, repeat) = match sym {
-			0..=15 => (sym as u8, 1),
-			16 => {
-				let Some(&earlier) = i.checked_sub(1).map(|p| &lens[p]) else {
-					return Err(Error::corrupt(r.used(), Fault::RepeatWithNoLength));
-				};
-				(earlier, 3 + r.bits(2)? as usize)
-			}
-			17 => (0, 3 + r.bits(3)? as usize),
-			_ => (0, 11 + r.bits(7)? as usize),
-		};
-		if i + repeat > lens.len() {
-			return Err(Error::corrupt(r.used(), Fault::LengthsOverrun));
-		}
-		lens[i..i + repeat].fill(value);
-		i += repeat;
-	}
-	if lens[END_OF_BLOCK] == 0 {
-		return Err(Error::corrupt(r.used(), Fault::NoEndOfBlock));
-	}
-	let lit = Decoder::new(&lens[..hlit], CodeKind::Literals).map_err(|f| Error::corrupt(r.used(), f))?;
-	let dist = Decoder::new(&lens[hlit..], CodeKind::Distances).map_err(|f| Error::corrupt(r.used(), f))?;
-	Ok((lit, dist))
-}
-
-/// Decode one block into `out`, returning early once it holds at least `stop` bytes.
-fn inflate_block(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &Decoder, max_len: usize, stop: usize) -> Result<()> {
-	loop {
-		if out.len() >= stop {
-			return Ok(());
-		}
-		let sym = lit.decode(r)? as usize;
-		if sym < 256 {
-			if out.len() >= max_len {
-				return Err(Error::TooLarge { limit: max_len });
-			}
-			out.push(sym as u8);
-			continue;
-		}
-		if sym == END_OF_BLOCK {
-			return Ok(());
-		}
-		let lc = sym - 257;
-		if lc >= LENGTH_FIRST.len() {
-			return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
-		}
-		let len = LENGTH_FIRST[lc] as usize + r.bits(LENGTH_EXTRA_BITS[lc] as u32)? as usize;
-		let dc = dist.decode(r)? as usize;
-		if dc >= DISTANCE_SYMBOLS {
-			return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
-		}
-		let d = DISTANCE_FIRST[dc] as usize + r.bits(DISTANCE_EXTRA_BITS[dc] as u32)? as usize;
-		if d > out.len() {
-			return Err(Error::corrupt(r.used(), Fault::DistanceBeforeStart));
-		}
-		if out.len() + len > max_len {
-			return Err(Error::TooLarge { limit: max_len });
-		}
-		let start = out.len() - d;
-		if d >= len {
-			out.extend_from_within(start..start + len);
-		} else if d == 1 {
-			let b = out[start];
-			out.resize(out.len() + len, b);
-		} else {
-			// Overlapping: the repeat is the last `d` bytes over and over.
-			let mut left = len;
-			while left > 0 {
-				let n = left.min(d);
-				out.extend_from_within(start..start + n);
-				left -= n;
-			}
-		}
-	}
-}
-
 /// The default and every numbered level, for tests to loop over.
 #[cfg(test)]
 pub(crate) fn every_level() -> Vec<Level> {
@@ -806,6 +829,7 @@ pub(crate) fn every_level() -> Vec<Level> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::error::{Error, Fault};
 
 	#[test]
 	fn level_zero_stores() {
@@ -857,6 +881,23 @@ mod tests {
 		for level in every_level() {
 			let raw = deflate(&data, level);
 			assert_eq!(inflate(&raw, data.len()).as_deref(), Ok(&data[..]), "{level:?}");
+		}
+	}
+
+	#[test]
+	fn a_deflater_keeps_only_what_it_still_needs() {
+		// Noise is stored, so its blocks are kept whole; a run's block is let go as it grows.
+		for data in [noise(3_000_000, 41), vec![0; 3_000_000]] {
+			for level in every_level() {
+				let mut deflater = Deflater::new(level, &[]);
+				let mut out = Vec::new();
+				for piece in data.chunks(10_000) {
+					deflater.feed(piece, &mut out);
+					assert!(deflater.kept.len() <= MAX_DISTANCE + LONGEST_WORTH_STORING + MOST_DEAD + INPUT_PIECE, "{level:?}: {}", deflater.kept.len());
+				}
+				deflater.finish(&mut out);
+				assert_eq!(inflate(&out, data.len()).as_deref(), Ok(&data[..]), "{level:?}");
+			}
 		}
 	}
 
