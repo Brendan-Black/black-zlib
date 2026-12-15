@@ -192,7 +192,7 @@ pub fn deflate(data: &[u8], level: Level) -> Vec<u8> {
 /// Compress `data` by searching for repeats as `search` says.
 pub(crate) fn deflate_with(data: &[u8], search: Search) -> Vec<u8> {
 	let mut w = BitWriter::default();
-	Searcher::new(search, data.len()).run(&mut w, Span { bytes: data, start: 0 }, Extent::End);
+	Searcher::new(search, data.len()).run(&mut w, data, Extent::End);
 	w.finish()
 }
 
@@ -203,8 +203,6 @@ pub(crate) struct Deflater {
 	w: BitWriter,
 	/// Input not yet compressed, after what repeats may still reach back to.
 	kept: Vec<u8>,
-	/// Where `kept` starts in the whole input.
-	start: usize,
 }
 
 enum Method {
@@ -219,7 +217,7 @@ enum Method {
 /// How much input a [`Deflater`] takes in before compressing what it can.
 const INPUT_PIECE: usize = 1 << 16;
 /// How much input no longer needed a [`Deflater`] lets build up before moving the rest down.
-const MOST_DEAD: usize = 1 << 17;
+const MOST_DEAD: usize = 4 * MAX_DISTANCE;
 
 impl Deflater {
 	/// A deflater whose output starts with `header`.
@@ -230,7 +228,7 @@ impl Deflater {
 		};
 		let mut w = BitWriter::default();
 		w.bytes(header);
-		Deflater { method, w, kept: Vec::new(), start: 0 }
+		Deflater { method, w, kept: Vec::new() }
 	}
 
 	/// Take in `input`, appending to `out` whatever whole blocks are ready.
@@ -261,11 +259,11 @@ impl Deflater {
 					None if self.kept.len() >= 1 << (MAX_BUCKET_BITS - 1) => searcher.insert(Box::new(Searcher::new(*search, MAX_DISTANCE))),
 					None => return,
 				};
-				searcher.run(&mut self.w, Span { bytes: &self.kept, start: self.start }, Extent::MoreToCome);
-				let dead = searcher.needs_from() - self.start;
-				if dead >= MOST_DEAD {
-					self.kept.drain(..dead);
-					self.start += dead;
+				searcher.run(&mut self.w, &self.kept, Extent::MoreToCome);
+				let dead = searcher.windows_done();
+				if dead * MAX_DISTANCE >= MOST_DEAD {
+					searcher.let_go(dead);
+					self.kept.drain(..dead * MAX_DISTANCE);
 				}
 			}
 		}
@@ -277,7 +275,7 @@ impl Deflater {
 			Method::Store => write_stored(&mut self.w, &self.kept, true),
 			Method::Search { search, searcher } => {
 				let mut searcher = searcher.unwrap_or_else(|| Box::new(Searcher::new(search, self.kept.len())));
-				searcher.run(&mut self.w, Span { bytes: &self.kept, start: self.start }, Extent::End);
+				searcher.run(&mut self.w, &self.kept, Extent::End);
 			}
 		}
 		self.w.align();
@@ -285,20 +283,7 @@ impl Deflater {
 	}
 }
 
-/// Part of the input: `bytes`, which start at position `start` of the whole.
-#[derive(Clone, Copy)]
-struct Span<'a> {
-	bytes: &'a [u8],
-	start: usize,
-}
-
-impl Span<'_> {
-	fn end(&self) -> usize {
-		self.start + self.bytes.len()
-	}
-}
-
-/// Whether a [`Span`] reaches the end of the input.
+/// Whether the data given reaches the end of the input.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Extent {
 	End,
@@ -317,13 +302,16 @@ const LONGEST_WORTH_STORING: usize = {
 };
 
 /// The search for repeats through the input, and the block being made of them. Positions count
-/// from the start of the whole input.
+/// from the start of the data [`run`](Self::run) is given.
 struct Searcher {
 	search: Search,
 	matcher: Matcher,
 	/// The block's symbols so far.
 	syms: Vec<Symbol>,
+	/// Where the block starts, or the part of it not let go.
 	block_start: usize,
+	/// How many of the block's bytes were let go.
+	block_gone: usize,
 	/// The next position to compress.
 	at: usize,
 	/// The match found at `at` one step early, while deciding whether to defer.
@@ -334,57 +322,67 @@ impl Searcher {
 	/// A searcher for `len` bytes of input.
 	fn new(search: Search, len: usize) -> Searcher {
 		let syms = Vec::with_capacity(BLOCK_SYMBOLS.min(len + 1));
-		Searcher { search, matcher: Matcher::new(len, search), syms, block_start: 0, at: 0, found_ahead: None }
+		Searcher { search, matcher: Matcher::new(len, search), syms, block_start: 0, block_gone: 0, at: 0, found_ahead: None }
 	}
 
-	/// The first position of the input that may still be read: what repeats reach back to, and
-	/// the current block while it may yet be stored.
-	fn needs_from(&self) -> usize {
-		let window = self.at.saturating_sub(MAX_DISTANCE);
-		if self.at - self.block_start > LONGEST_WORTH_STORING { window } else { window.min(self.block_start) }
+	/// How many whole windows at the start of the data nothing reads again: repeats can't reach
+	/// back to them, and the current block doesn't start there or is too long to be stored.
+	fn windows_done(&self) -> usize {
+		let reach = self.at.saturating_sub(MAX_DISTANCE);
+		let block_len = self.block_gone + self.at - self.block_start;
+		let done = if block_len > LONGEST_WORTH_STORING { reach } else { reach.min(self.block_start) };
+		done / MAX_DISTANCE
 	}
 
-	/// Compress `span` from where the last call stopped: to its end when that's the input's, else
-	/// as far as bytes yet to come can't change. `span` holds everything from `needs_from` on.
-	fn run(&mut self, w: &mut BitWriter, span: Span, extent: Extent) {
-		let Searcher { search, matcher: m, syms, block_start, found_ahead, .. } = self;
-		let Span { bytes, start } = span;
-		let end = span.end();
-		let stop = if extent == Extent::End { end } else { (end + 1).saturating_sub(LOOKAHEAD) };
+	/// Move every position down by `windows` whole windows, whose bytes the data starts without
+	/// from now on.
+	fn let_go(&mut self, windows: usize) {
+		let gone = windows * MAX_DISTANCE;
+		self.matcher.let_go(gone);
+		self.at -= gone;
+		self.block_gone += gone.saturating_sub(self.block_start);
+		self.block_start = self.block_start.saturating_sub(gone);
+	}
+
+	/// Compress `data` from where the last call stopped: to its end when that's the input's, else
+	/// as far as bytes yet to come can't change.
+	fn run(&mut self, w: &mut BitWriter, data: &[u8], extent: Extent) {
+		let stop = if extent == Extent::End { data.len() } else { (data.len() + 1).saturating_sub(LOOKAHEAD) };
+		let m = &mut self.matcher;
 		let mut i = self.at;
 		while i < stop {
-			let (len, dist) = found_ahead.take().unwrap_or_else(|| m.find(&span, i));
-			m.insert(&span, i);
+			let (len, dist) = self.found_ahead.take().unwrap_or_else(|| m.find(data, i));
+			m.insert(data, i);
 			if len < SHORTEST_MATCH {
-				syms.push(Symbol::literal(bytes[i - start]));
+				self.syms.push(Symbol::literal(data[i]));
 				i += 1;
 			} else {
 				// Deferring: if the next position starts a longer match, take this byte as a
 				// literal instead.
-				let ahead = if search.defer_limit.is_some_and(|limit| len < limit) { Some(m.find(&span, i + 1)) } else { None };
+				let ahead = if self.search.defer_limit.is_some_and(|limit| len < limit) { Some(m.find(data, i + 1)) } else { None };
 				if let Some(ahead) = ahead.filter(|a| a.0 > len) {
-					syms.push(Symbol::literal(bytes[i - start]));
+					self.syms.push(Symbol::literal(data[i]));
 					i += 1;
-					*found_ahead = Some(ahead);
+					self.found_ahead = Some(ahead);
 				} else {
-					syms.push(Symbol { len: len as u16, dist: dist as u16 });
-					if len <= search.index_limit {
+					self.syms.push(Symbol { len: len as u16, dist: dist as u16 });
+					if len <= self.search.index_limit {
 						for k in i + 1..i + len {
-							m.insert(&span, k);
+							m.insert(data, k);
 						}
 					}
 					i += len;
 				}
 			}
-			if syms.len() >= BLOCK_SYMBOLS {
-				write_block(w, syms, Raw::of(span, *block_start, i), i == end);
-				syms.clear();
-				*block_start = i;
+			if self.syms.len() >= BLOCK_SYMBOLS {
+				write_block(w, &self.syms, Raw { gone: self.block_gone, kept: &data[self.block_start..i] }, i == data.len());
+				self.syms.clear();
+				(self.block_start, self.block_gone) = (i, 0);
 			}
 		}
 		self.at = i;
-		if extent == Extent::End && (!syms.is_empty() || end == 0) {
-			write_block(w, syms, Raw::of(span, *block_start, end), true);
+		if extent == Extent::End && (!self.syms.is_empty() || data.is_empty()) {
+			write_block(w, &self.syms, Raw { gone: self.block_gone, kept: &data[self.block_start..] }, true);
 		}
 	}
 }
@@ -392,15 +390,10 @@ impl Searcher {
 /// The input bytes of a block.
 #[derive(Clone, Copy)]
 struct Raw<'a> {
-	len: usize,
-	/// `None` once there are too many to be worth storing, and they were let go.
-	bytes: Option<&'a [u8]>,
-}
-
-impl<'a> Raw<'a> {
-	fn of(span: Span<'a>, from: usize, to: usize) -> Raw<'a> {
-		Raw { len: to - from, bytes: from.checked_sub(span.start).map(|at| &span.bytes[at..to - span.start]) }
-	}
+	/// How many were let go, once there were too many to be worth storing.
+	gone: usize,
+	/// Those after them.
+	kept: &'a [u8],
 }
 
 /// The hash table's size, as a power of two: big enough that positions rarely share a
@@ -428,17 +421,23 @@ impl Matcher {
 		Matcher { latest: vec![0; 1 << bucket_bits], earlier: vec![0; window], bucket_bits, search }
 	}
 
-	/// The hash of the three bytes at `at` of `d`.
-	#[inline]
-	fn hash(&self, d: &[u8], at: usize) -> usize {
-		let v = (d[at] as u32) << 16 | (d[at + 1] as u32) << 8 | d[at + 2] as u32;
+	/// Move every position down by `gone`, a whole number of windows, so that each keeps its slot.
+	/// Those that go below the start become none: they are out of reach.
+	fn let_go(&mut self, gone: usize) {
+		debug_assert_eq!(gone % self.earlier.len(), 0);
+		for position in self.latest.iter_mut().chain(&mut self.earlier) {
+			*position = position.saturating_sub(gone);
+		}
+	}
+
+	fn hash(&self, d: &[u8], i: usize) -> usize {
+		let v = (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32;
 		(v.wrapping_mul(0x9E37_79B1) >> (32 - self.bucket_bits)) as usize
 	}
 
-	#[inline]
-	fn insert(&mut self, span: &Span, i: usize) {
-		if i + SHORTEST_MATCH <= span.end() {
-			let h = self.hash(span.bytes, i - span.start);
+	fn insert(&mut self, d: &[u8], i: usize) {
+		if i + SHORTEST_MATCH <= d.len() {
+			let h = self.hash(d, i);
 			let slot = i & (self.earlier.len() - 1);
 			self.earlier[slot] = self.latest[h];
 			self.latest[h] = i + 1;
@@ -446,16 +445,14 @@ impl Matcher {
 	}
 
 	/// The longest earlier match for the bytes at `i` as (length, distance), or length 0.
-	fn find(&self, span: &Span, i: usize) -> (usize, usize) {
-		if i + SHORTEST_MATCH > span.end() {
+	fn find(&self, d: &[u8], i: usize) -> (usize, usize) {
+		if i + SHORTEST_MATCH > d.len() {
 			return (0, 0);
 		}
-		let d = span.bytes;
-		let here = i - span.start;
-		let max_len = LONGEST_MATCH.min(d.len() - here);
+		let max_len = LONGEST_MATCH.min(d.len() - i);
 		let stop = self.search.stop_length.min(max_len);
 		let (mut best_len, mut best_dist) = (0, 0);
-		let mut next = self.latest[self.hash(d, here)];
+		let mut next = self.latest[self.hash(d, i)];
 		let mut tries = self.search.depth;
 		while next != 0 && tries > 0 {
 			let cand = next - 1;
@@ -463,11 +460,10 @@ impl Matcher {
 				break;
 			}
 			tries -= 1;
-			let there = cand - span.start;
 			// Only a candidate that beats the best so far is worth comparing in full.
 			let probe = best_len.min(max_len - 1);
-			if d[there + probe] == d[here + probe] {
-				let len = common_length(&d[there..], &d[here..], max_len);
+			if d[cand + probe] == d[i + probe] {
+				let len = common_length(&d[cand..], &d[i..], max_len);
 				if len > best_len {
 					(best_len, best_dist) = (len, i - cand);
 					if len >= stop {
@@ -568,11 +564,12 @@ fn write_block(w: &mut BitWriter, syms: &[Symbol], raw: Raw, last: bool) {
 	let fixed_lit = fixed_literal_lengths();
 	let fixed_bits = 3 + data_bits(syms, &fixed_lit, &FIXED_DISTANCE_LENGTHS);
 	// Each stored chunk: 3 header bits, up to 7 bits of padding, LEN and NLEN, the bytes.
-	let stored_bits = raw.len.div_ceil(LONGEST_STORED).max(1) * (3 + 7 + 32) + raw.len * 8;
+	let raw_len = raw.gone + raw.kept.len();
+	let stored_bits = raw_len.div_ceil(LONGEST_STORED).max(1) * (3 + 7 + 32) + raw_len * 8;
 
 	if stored_bits < dynamic_bits.min(fixed_bits) {
-		let raw = raw.bytes.expect("a block too long to store is never smallest stored");
-		write_stored(w, raw, last);
+		assert_eq!(raw.gone, 0, "a block too long to store is never smallest stored");
+		write_stored(w, raw.kept, last);
 	} else if fixed_bits <= dynamic_bits {
 		w.bits(last as u32, 1);
 		w.bits(1, 2);
