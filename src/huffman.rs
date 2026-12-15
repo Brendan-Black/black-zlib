@@ -181,7 +181,10 @@ impl Decoder {
 		if r.n < MAX_BITS {
 			return Err(r.cut_short());
 		}
-		Err(Error::corrupt(r.used(), Fault::UnknownCode))
+		let offset = r.used();
+		// The bits it took to tell count as read, wherever the input was cut into pieces.
+		r.consume(MAX_BITS)?;
+		Err(Error::corrupt(offset, Fault::UnknownCode))
 	}
 }
 

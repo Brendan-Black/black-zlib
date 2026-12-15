@@ -2,7 +2,8 @@
 //! files and HTTP's `Content-Encoding: gzip` use.
 
 use crate::checksum::crc32;
-use crate::deflate::{Level, deflate, inflate_into};
+use crate::deflate::{Level, deflate};
+use crate::inflate::inflate_into;
 use crate::{Check, Error, Fault, Result};
 
 const MAGIC: [u8; 2] = [0x1F, 0x8B];

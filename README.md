@@ -8,7 +8,7 @@ black-png. Written from the RFCs (1950, 1951 and 1952).
 | Module | What it does |
 | --- | --- |
 | `deflate` | Raw deflate data (RFC 1951), as zip stores it: `deflate` and `inflate` |
-| `zlib` | zlib streams (RFC 1950), as PNG stores its pixels and git its objects: `compress` and `decompress`, checking the Adler-32; `decompress_counted` also says where the stream ended, for formats like git's packs that put streams back to back without recording their lengths; `decompress_prefix` stops once it has the start of the data |
+| `zlib` | zlib streams (RFC 1950), as PNG stores its pixels and git its objects: `compress` and `decompress`, checking the Adler-32; `decompress_counted` also says where the stream ended, for formats like git's packs that put streams back to back without recording their lengths; `decompress_prefix` stops once it has the start of the data; `Compressor` and `Decompressor` do the same a piece at a time, in bounded memory, for data that is large or still arriving |
 | `gzip` | gzip data (RFC 1952), as `.gz` files and HTTP `Content-Encoding: gzip` use: `compress` and `decompress`, reading every header field and several members in a row, checking each CRC-32 and length |
 | `checksum` | CRC-32 and Adler-32, whole or continued over pieces |
 
@@ -70,6 +70,7 @@ system's `gzip` both ways, and skips itself where gzip isn't installed (as on Wi
 level must decompress here, and git must read and `fsck` the streams compressed here. It
 skips itself where git isn't installed. Run it with `-- --nocapture` to print our sizes
 against git's at each level.
+`tests/incremental.rs` checks that the piecewise codec agrees with the whole-buffer one, however the input is cut.
 They also run on Windows (from WSL, cross-build them with [cargo-xwin](https://github.com/rust-cross/cargo-xwin) and run them there).
 
 ## License
