@@ -290,9 +290,10 @@ enum Extent {
 	MoreToCome,
 }
 
-/// How many bytes from a position on decide what it's compressed as: a match there, or one a
-/// byte later when deferring, and the bytes hashed at each position inside it.
-const LOOKAHEAD: usize = 1 + LONGEST_MATCH + SHORTEST_MATCH;
+/// How many bytes from a position on settle what it's compressed as, whatever comes after them:
+/// the byte itself, put out as a literal when the match is deferred; the longest match, from the
+/// next byte on; and the bytes after the match that are hashed along with its last.
+const SETTLING_BYTES: usize = 1 + LONGEST_MATCH + (SHORTEST_MATCH - 1);
 
 /// Past this many bytes a block is never stored: its symbols with the fixed codes take at most
 /// 9 bits for a literal, and for a repeat 8 + 5 (length) and 5 + 13 (distance).
@@ -347,7 +348,7 @@ impl Searcher {
 	/// Compress `data` from where the last call stopped: to its end when that's the input's, else
 	/// as far as bytes yet to come can't change.
 	fn run(&mut self, w: &mut BitWriter, data: &[u8], extent: Extent) {
-		let stop = if extent == Extent::End { data.len() } else { (data.len() + 1).saturating_sub(LOOKAHEAD) };
+		let stop = if extent == Extent::End { data.len() } else { (data.len() + 1).saturating_sub(SETTLING_BYTES) };
 		let m = &mut self.matcher;
 		let mut i = self.at;
 		while i < stop {
