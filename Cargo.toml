@@ -8,7 +8,7 @@ description = "Deflate, zlib and gzip compression and decompression, with no dep
 exclude = ["bench/corpus"]
 
 [package.metadata.black]
-version = "0.6.0"
+version = "0.7.0"
 
 [dependencies]
 
