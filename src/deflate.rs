@@ -47,8 +47,9 @@ impl Level {
 		}
 	}
 
-	/// 0 to 9: the level this one compresses as.
-	fn number(self) -> u8 {
+	/// 0 to 9: the level this one compresses as; for [`DEFAULT`](Level::DEFAULT), the level
+	/// this crate thinks best.
+	pub const fn number(self) -> u8 {
 		match self.0 {
 			Choice::Default => DEFAULT_NUMBER,
 			Choice::Number(n) => n,
