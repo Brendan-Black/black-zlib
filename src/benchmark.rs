@@ -8,6 +8,8 @@
 //! `benchmark::choose` searches the settings and prints a new `LEVELS`; `benchmark::compare`
 //! measures the levels as they are and prints the table the README records.
 //! `benchmark::decompress` needs no git, and prints how fast streams of each size decompress.
+//! `benchmark::compress` and `benchmark::index_limits` need none either: how fast each level compresses in
+//! memory, and what the quickest levels gain and lose with each index limit.
 //!
 //! The corpus is fixed: the files committed under `bench/corpus` (source code and prose from
 //! the black crates and gowonow, and a small executable built from Rust), and files generated
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::deflate::{Search, deflate_with};
+use crate::deflate::{LEVELS, LONGEST_MATCH, Search, deflate_with};
 use crate::{Level, checksum, zlib};
 
 /// Runs of each timing; the least is kept.
@@ -519,5 +521,55 @@ fn decompress() {
 	for (name, streams, least) in rows {
 		let bytes = streams.iter().map(|(_, len)| len).sum();
 		println!("| {name} | {} | {:.0} | {:.0} |", streams.len(), least.as_secs_f64() * 1e9 / streams.len() as f64, mb_per_s(bytes, least));
+	}
+}
+
+/// The least time of many rounds to compress the corpus with each of `searches`, taken in turn, and the bytes it makes.
+fn in_turn(loose: &[Vec<u8>], searches: &[Search]) -> Vec<(usize, Duration)> {
+	const ROUNDS: usize = 15;
+	let mut rows = vec![(0, Duration::MAX); searches.len()];
+	for _ in 0..ROUNDS {
+		for (&search, (size, least)) in searches.iter().zip(&mut rows) {
+			let start = Instant::now();
+			*size = loose.iter().map(|l| deflate_with(l, search).len()).sum();
+			*least = start.elapsed().min(*least);
+		}
+	}
+	rows
+}
+
+/// How fast each level compresses in memory: a minute or so, and needs nothing but the corpus.
+#[test]
+#[ignore = "a benchmark: only for reading its figures"]
+fn compress() {
+	if cfg!(debug_assertions) {
+		panic!("run the benchmark with --release");
+	}
+	let loose: Vec<Vec<u8>> = corpus().iter().map(Sample::loose).collect();
+	let total = loose.iter().map(Vec::len).sum();
+	println!("| Level | bytes | MB/s |");
+	println!("|---|---|---|");
+	for (n, (size, least)) in in_turn(&loose, &LEVELS).into_iter().enumerate() {
+		println!("| {} | {size} | {:.1} |", n + 1, mb_per_s(total, least));
+	}
+}
+
+/// What each index limit does to the size and the speed of the greedy levels.
+#[test]
+#[ignore = "a benchmark: only for reading its figures"]
+fn index_limits() {
+	const LIMITS: [usize; 11] = [0, 3, 4, 6, 8, 10, 12, 16, 32, 64, LONGEST_MATCH];
+	if cfg!(debug_assertions) {
+		panic!("run the benchmark with --release");
+	}
+	let loose: Vec<Vec<u8>> = corpus().iter().map(Sample::loose).collect();
+	let total = loose.iter().map(Vec::len).sum();
+	println!("| Level | index limit | bytes | MB/s |");
+	println!("|---|---|---|---|");
+	for (n, level) in LEVELS.iter().enumerate().take(4) {
+		let searches = LIMITS.map(|index_limit| Search { index_limit, ..*level });
+		for (limit, (size, least)) in LIMITS.iter().zip(in_turn(&loose, &searches)) {
+			println!("| {} | {limit} | {size} | {:.1} |", n + 1, mb_per_s(total, least));
+		}
 	}
 }

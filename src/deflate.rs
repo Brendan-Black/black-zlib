@@ -99,7 +99,12 @@ pub(crate) struct Search {
 	/// The stop length: a match this long ends the search early.
 	pub(crate) stop_length: usize,
 	/// The index limit: the positions inside a match longer than this aren't added to the
-	/// hash chains, which saves time on long repeats and costs a little size.
+	/// hash chains, so later data can't repeat from there.
+	///
+	/// What it buys, as `benchmark::index_limits` measured it over the corpus on 2026-12-30 at level 1 (at levels 2 to 4 alike):
+	/// with 0, 4 and 8 the speed is about the same (within 3 %), and the output 1.054, 1.024 and 1.017 times that without a limit; then
+	/// 16 is 3 % slower than 8 and none (258) is 7 % slower. So 8 has nearly all the speed there is to have, and levels 1 and 2,
+	/// which are for speed, use it; the levels above give up the speed for the size.
 	pub(crate) index_limit: usize,
 }
 
