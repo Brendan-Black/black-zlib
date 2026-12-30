@@ -88,6 +88,11 @@ impl<'a> BitReader<'a> {
 	}
 
 	/// Make `buf` hold at least `want` bits (at most 56), if there are that many left.
+	///
+	/// Away from the end of the input this is the refill published as "Variant 4" in Fabian Giesen's "Reading bits in far too many ways
+	/// (part 2)" (<https://fgiesen.wordpress.com/2018/02/20/reading-bits-in-far-too-many-ways-part-2/>), which credits an earlier use to
+	/// Eric Biggers' Xpack: eight bytes are read and put above the `n` bits held, but only the whole bytes that leave `n` from 56 to 63
+	/// are counted as taken. The bits above `n` are then the start of the next byte, which the next refill puts there again, unchanged.
 	#[inline]
 	pub(crate) fn fill(&mut self, want: u32) {
 		if self.n >= want {
