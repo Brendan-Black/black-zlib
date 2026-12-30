@@ -521,33 +521,19 @@ static LENGTH_CODES: [u8; LONGEST_MATCH + 1] = {
 	t
 };
 
-/// Distance codes: for distances 1 to 256 by distance − 1, and beyond by (distance − 1) / 128.
-static DISTANCE_CODES: [u8; 512] = {
-	let mut t = [0u8; 512];
-	let mut code = 0;
-	while code < DISTANCE_FIRST.len() {
-		let first = DISTANCE_FIRST[code] as usize;
-		let end = if code + 1 < DISTANCE_FIRST.len() { DISTANCE_FIRST[code + 1] as usize } else { MAX_DISTANCE + 1 };
-		let mut d = first;
-		while d < end {
-			if d <= 256 {
-				t[d - 1] = code as u8;
-			} else {
-				t[256 + ((d - 1) >> 7)] = code as u8;
-			}
-			d += 1;
-		}
-		code += 1;
-	}
-	t
-};
-
 fn len_code(len: usize) -> usize {
 	LENGTH_CODES[len] as usize
 }
 
+/// The distance code of `dist`. By the table of RFC 1951 3.2.5, counting distances from 0, every run of distances that have the same
+/// highest bit is halved between two codes: the number of that bit says which pair, and the bit below it which of the two. Distances
+/// 0 and 1 have no bit below, and are codes 0 and 1.
 fn dist_code(dist: usize) -> usize {
-	if dist <= 256 { DISTANCE_CODES[dist - 1] as usize } else { DISTANCE_CODES[256 + ((dist - 1) >> 7)] as usize }
+	let from_zero = dist as u32 - 1;
+	match from_zero.checked_ilog2() {
+		None | Some(0) => from_zero as usize,
+		Some(highest) => (2 * highest + (from_zero >> (highest - 1) & 1)) as usize,
+	}
 }
 
 /// Write one block of `syms`, which encode the input bytes `raw`, whichever way is smallest.
@@ -834,6 +820,17 @@ pub(crate) fn every_level() -> Vec<Level> {
 mod tests {
 	use super::*;
 	use crate::error::{Error, Fault};
+
+	#[test]
+	fn each_distance_has_the_code_whose_distances_hold_it() {
+		for (code, (&first, &extra)) in DISTANCE_FIRST.iter().zip(&DISTANCE_EXTRA_BITS).enumerate() {
+			let first = usize::from(first);
+			for dist in first..first + (1 << extra) {
+				assert_eq!(dist_code(dist), code, "{dist}");
+			}
+		}
+		assert_eq!(dist_code(MAX_DISTANCE), DISTANCE_FIRST.len() - 1);
+	}
 
 	#[test]
 	fn level_zero_stores() {
