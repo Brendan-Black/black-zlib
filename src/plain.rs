@@ -6,6 +6,9 @@ use crate::deflate::{CODE_LENGTH_ORDER, DISTANCE_EXTRA_BITS, DISTANCE_FIRST, END
 use crate::huffman::Shape;
 use crate::{Error, Fault, Result};
 
+/// The most bits in a code (RFC 1951 3.2.7).
+const LONGEST_CODE: u8 = 15;
+
 /// What decoding some data gave.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Decoded {
@@ -33,11 +36,32 @@ struct Plain<'a> {
 	stop: usize,
 }
 
-/// A code: how many symbols have codes of each length, and which.
+/// A code as the binary tree of RFC 1951 3.2.1: from the root, each bit read says which way to go, to the symbol at a leaf.
 struct Code {
-	count: [usize; 16],
-	/// The used symbols by their code.s length, then by symbol.
-	symbols: Vec<usize>,
+	/// The root first.
+	nodes: Vec<Node>,
+	/// How many symbols have a code, or are to have one.
+	used: usize,
+	fit: Fit,
+}
+
+#[derive(Clone, Copy)]
+enum Node {
+	/// No code comes here.
+	Bare,
+	Leaf(usize),
+	/// The nodes that a 0 and a 1 lead to.
+	Fork([usize; 2]),
+}
+
+/// Whether the symbols fill their tree.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+	Complete,
+	/// Some bits lead to no symbol.
+	Bare,
+	/// Some symbols have no place left.
+	Crowded,
 }
 
 impl Plain<'_> {
@@ -134,27 +158,27 @@ impl Plain<'_> {
 	/// That the code is complete, or has one code of one bit and `may_be_one`, or none and
 	/// `may_be_none`.
 	fn check(&self, code: &Code, may_be_one: bool, may_be_none: bool) -> Result<()> {
-		let sum: usize = (1..16).map(|len| code.count[len] << (15 - len)).sum();
-		let used: usize = code.count[1..].iter().sum();
-		match sum {
-			32_768 => Ok(()),
-			32_769.. => self.corrupt(Fault::OverSubscribedCode),
-			_ if may_be_one && used == 1 && code.count[1] == 1 || may_be_none && used == 0 => Ok(()),
-			_ => self.corrupt(Fault::IncompleteCode),
+		let is_one_bit = matches!(code.nodes[0], Node::Fork([zero, _]) if matches!(code.nodes[zero], Node::Leaf(_)));
+		match code.fit {
+			Fit::Complete => Ok(()),
+			Fit::Crowded => self.corrupt(Fault::OverSubscribedCode),
+			Fit::Bare if may_be_one && code.used == 1 && is_one_bit || may_be_none && code.used == 0 => Ok(()),
+			Fit::Bare => self.corrupt(Fault::IncompleteCode),
 		}
 	}
 
-	/// The symbol whose code comes next, found by the codes of each length in turn.
+	/// The symbol whose code comes next. Bits that lead to none are read to the length of the longest code before they are refused.
 	fn symbol(&mut self, code: &Code) -> Result<usize> {
 		let start = self.bit;
-		let (mut read, mut first, mut shorter) = (0, 0, 0);
-		for len in 1..16 {
-			read = read << 1 | self.bits(1)?;
-			first = (first + if len > 1 { code.count[len - 1] } else { 0 }) << 1;
-			if read < first + code.count[len] {
-				return Ok(code.symbols[shorter + read - first]);
+		let mut at = 0;
+		for _ in 0..LONGEST_CODE {
+			let bit = self.bits(1)?;
+			if let Node::Fork(ways) = code.nodes[at] {
+				at = ways[bit];
 			}
-			shorter += code.count[len];
+			if let Node::Leaf(symbol) = code.nodes[at] {
+				return Ok(symbol);
+			}
 		}
 		Err(Error::corrupt(start.div_ceil(8), Fault::UnknownCode))
 	}
@@ -196,14 +220,36 @@ impl Plain<'_> {
 }
 
 impl Code {
+	/// RFC 1951 3.2.2 gives two rules: shorter codes come before longer ones, and codes of one length come in the order of their symbols. So the
+	/// tree is grown a level at a time, and at each the symbols of that length take the leftmost places.
 	fn new(lens: &[u8]) -> Code {
-		let mut count = [0; 16];
-		for &len in lens.iter().filter(|&&len| len != 0) {
-			count[usize::from(len)] += 1;
+		let used = lens.iter().filter(|&&len| len != 0).count();
+		let mut nodes = vec![Node::Bare];
+		// The places of one level that are not taken, from the left.
+		let mut places = vec![0];
+		let mut left = used;
+		for len in 1..=LONGEST_CODE {
+			if left == 0 {
+				break;
+			}
+			let mut below = Vec::with_capacity(2 * places.len());
+			for place in places {
+				let ways = [nodes.len(), nodes.len() + 1];
+				nodes.extend([Node::Bare; 2]);
+				nodes[place] = Node::Fork(ways);
+				below.extend(ways);
+			}
+			let symbols: Vec<usize> = (0..lens.len()).filter(|&symbol| lens[symbol] == len).collect();
+			if symbols.len() > below.len() {
+				return Code { nodes, used, fit: Fit::Crowded };
+			}
+			places = below.split_off(symbols.len());
+			for (&place, &symbol) in below.iter().zip(&symbols) {
+				nodes[place] = Node::Leaf(symbol);
+			}
+			left -= symbols.len();
 		}
-		let mut symbols: Vec<usize> = (0..lens.len()).filter(|&symbol| lens[symbol] != 0).collect();
-		symbols.sort_by_key(|&symbol| lens[symbol]);
-		Code { count, symbols }
+		Code { nodes, used, fit: if places.is_empty() { Fit::Complete } else { Fit::Bare } }
 	}
 }
 
