@@ -16,19 +16,24 @@ pub(crate) const FIRST_RESERVE: usize = 1 << 16;
 
 /// Decompress the deflate data starting at byte `start` of `data`, appending to `out`, until
 /// the final block ends or `out` holds at least `stop` bytes. `out` may never hold more than
-/// `max_len` bytes. Gives the position just past the input read; errors give positions in
+/// `max_len` bytes. What it holds already counts towards both, and is out of reach of the data's
+/// repeats. Gives the position just past the input read; errors give positions in
 /// `data`.
 pub(crate) fn inflate_into(data: &[u8], start: usize, out: &mut Vec<u8>, max_len: usize, stop: usize) -> Result<usize> {
 	let mut r = BitReader::new(data, start);
-	let bounds = Bounds { max_len, stop };
+	let bounds = Bounds { max_len: max_len.saturating_sub(out.len()), stop: stop.saturating_sub(out.len()) };
 	let mut output = Output::after(std::mem::take(out));
-	output.reserve(bounds.room_limit().saturating_sub(output.len()).min(FIRST_RESERVE));
+	output.reserve(bounds.room_limit().min(FIRST_RESERVE));
 	let ran = Inflater::new().run(&mut r, &mut output, bounds);
 	*out = output.into_bytes();
-	ran.map(|_| r.used())
+	match ran {
+		Ok(_) => Ok(r.used()),
+		Err(Error::TooLarge { .. }) => Err(Error::TooLarge { limit: max_len }),
+		Err(error) => Err(error),
+	}
 }
 
-/// How long the output may get.
+/// How long the stream's output may get.
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds {
 	/// Going past this length is [`Error::TooLarge`], with this as its limit.
@@ -300,6 +305,10 @@ fn inflate_most_symbols(r: &mut BitReader, out: &mut Output, lit: &LiteralDecode
 		Some(Mark { pos: pos + ((63 - n) / 8) as usize, buf: buf | word << n, n: n | 56 })
 	};
 	let past = |Mark { pos, buf, n }: Mark, bits: u32| Mark { pos, buf: buf >> bits, n: n - bits };
+	// The input's last symbols all stop here, before the time it takes to set up the rest.
+	if filled(r.mark()).is_none() {
+		return false;
+	}
 	let (bytes, out_len) = out.parts();
 	let bytes_end = bytes.len().min(bounds.max_len);
 	let bytes = &mut bytes[..bytes_end];
@@ -420,21 +429,28 @@ mod tests {
 	use crate::plain::{Decoded, Noise, decode, stream};
 	use crate::{checksum, zlib};
 
-	fn inflated(data: &[u8], max_len: usize, stop: usize) -> Decoded {
-		let mut output = Vec::new();
-		let (result, used) = match inflate_into(data, 0, &mut output, max_len, stop) {
-			Ok(used) => (Ok(()), used),
-			// Only the piecewise decompressor says what was used up to an error.
-			Err(error) => (Err(error), decode(data, max_len, stop).used),
-		};
-		Decoded { output, result, used }
+	/// Check that `data` gives the same as the plain decoder's `expected`, whether it is all there is or
+	/// its output goes after another stream's.
+	fn assert_inflates(data: &[u8], max_len: usize, stop: usize, expected: &Decoded, about: &str) {
+		for before in [0, 1, 40_000] {
+			let mut output = vec![0xEE; before];
+			let (result, used) = match inflate_into(data, 0, &mut output, before + max_len, stop.saturating_add(before)) {
+				Ok(used) => (Ok(()), used),
+				// Only the piecewise decompressor says what was used up to an error.
+				Err(Error::TooLarge { limit }) => (Err(Error::TooLarge { limit: limit - before }), expected.used),
+				Err(error) => (Err(error), expected.used),
+			};
+			let own = output.split_off(before);
+			assert!(output.iter().all(|&byte| byte == 0xEE), "{about}: the {before} bytes before stay");
+			assert_eq!(&Decoded { output: own, result, used }, expected, "{about}, at most {max_len} bytes, stopping at {stop}, after {before}");
+		}
 	}
 
 	/// Compare the decoders on `data` at every kind of bound, and give the plain one's answer
 	/// without any.
 	fn compare(data: &[u8], noise: &mut Noise, about: &str) -> Decoded {
 		let whole = decode(data, 1 << 20, usize::MAX);
-		assert_eq!(inflated(data, 1 << 20, usize::MAX), whole, "{about}");
+		assert_inflates(data, 1 << 20, usize::MAX, &whole, about);
 		let len = whole.output.len();
 		for (max_len, stop) in [
 			(len, usize::MAX),
@@ -443,7 +459,7 @@ mod tests {
 			(len, noise.below(len + 1)),
 			(noise.below(len + 1), noise.below(len + 1)),
 		] {
-			assert_eq!(inflated(data, max_len, stop), decode(data, max_len, stop), "{about}, at most {max_len} bytes, stopping at {stop}");
+			assert_inflates(data, max_len, stop, &decode(data, max_len, stop), about);
 		}
 		whole
 	}
@@ -519,7 +535,8 @@ mod tests {
 			let mut data = stream(&mut noise, i % 2 == 0);
 			data.truncate(400);
 			for cut in 0..=data.len() {
-				assert_eq!(inflated(&data[..cut], 1 << 20, usize::MAX), decode(&data[..cut], 1 << 20, usize::MAX), "stream {i} cut at {cut}");
+				let data = &data[..cut];
+				assert_inflates(data, 1 << 20, usize::MAX, &decode(data, 1 << 20, usize::MAX), &format!("stream {i} cut at {cut}"));
 			}
 			let plain = decode(&data, 1 << 20, usize::MAX);
 			let good = plain.result.is_ok();

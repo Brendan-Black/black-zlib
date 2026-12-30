@@ -335,6 +335,7 @@ fn check_header(data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::plain::repeat_after;
 
 	#[test]
 	fn level_zero_stores_inside_the_wrapper() {
@@ -416,6 +417,39 @@ mod tests {
 		assert_eq!(decompress(&[0x78, 0xBB, 0, 0, 0, 1], 100), Err(Error::Unsupported(Unsupported::PresetDictionary)));
 		assert_eq!(decompress(&[], 100), Err(Error::CutShort { len: 0 }));
 		assert_eq!(decompress(&[0x78], 100), Err(Error::CutShort { len: 1 }));
+	}
+
+	#[test]
+	fn a_repeat_reaches_back_to_the_start_and_no_further() {
+		for literals in [&b""[..], b"x", b"xy", &[b'z'; 300]] {
+			let expected = literals.iter().copied().cycle().take(literals.len() + 3).collect::<Vec<u8>>();
+			let checksum = adler32(&expected).to_be_bytes();
+			let stream = |distance| [&header(Level::DEFAULT)[..], &repeat_after(literals, distance), &checksum].concat();
+			for size in [1, usize::MAX] {
+				let fed = |stream: &[u8]| {
+					let mut decompressor = Decompressor::new(1 << 20);
+					let mut out = Vec::new();
+					for mut input in stream.chunks(size) {
+						loop {
+							let piece = decompressor.feed(input)?;
+							out.extend_from_slice(piece.output);
+							input = &input[piece.used..];
+							if piece.status != Status::HasMore {
+								break;
+							}
+						}
+					}
+					decompressor.finish().map(|()| out)
+				};
+				let too_far = stream(literals.len() + 1);
+				let error = fed(&too_far);
+				assert!(matches!(error, Err(Error::Corrupt { fault: Fault::DistanceBeforeStart, .. })), "{} bytes, in pieces of {size}", literals.len());
+				assert_eq!(decompress(&too_far, 1 << 20), error);
+				if !literals.is_empty() {
+					assert_eq!(fed(&stream(literals.len())).as_ref(), Ok(&expected), "{} bytes, in pieces of {size}", literals.len());
+				}
+			}
+		}
 	}
 
 	#[test]

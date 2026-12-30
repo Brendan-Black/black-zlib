@@ -227,6 +227,26 @@ impl Noise {
 	}
 }
 
+/// One block of the fixed codes: `literals`, then a repeat of 3 bytes from `distance` back, however
+/// little there is to repeat.
+pub(crate) fn repeat_after(literals: &[u8], distance: usize) -> Vec<u8> {
+	const FIXED_BLOCK: u32 = 1;
+	let lens = fixed_literal_lengths();
+	let codes = Shape::new(&lens).reversed_codes(&lens);
+	let mut w = BitWriter::default();
+	w.bits(1, 1);
+	w.bits(FIXED_BLOCK, 2);
+	// The first length symbol is a length of 3.
+	for symbol in literals.iter().map(|&byte| usize::from(byte)).chain([END_OF_BLOCK + 1]) {
+		w.bits(codes[symbol].into(), lens[symbol].into());
+	}
+	let symbol = DISTANCE_FIRST.iter().rposition(|&first| usize::from(first) <= distance).expect("a distance is 1 or more");
+	w.bits(Shape::new(&[5; 32]).reversed_codes(&[5; 32])[symbol].into(), 5);
+	w.bits((distance - usize::from(DISTANCE_FIRST[symbol])) as u32, DISTANCE_EXTRA_BITS[symbol].into());
+	w.bits(codes[END_OF_BLOCK].into(), lens[END_OF_BLOCK].into());
+	w.finish()
+}
+
 /// Deflate data that no compressor would write: blocks of every kind, codes of every shape, repeats
 /// of every length and distance, in any order. Mostly good; `faulty` puts faults in some.
 pub(crate) fn stream(noise: &mut Noise, faulty: bool) -> Vec<u8> {

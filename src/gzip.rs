@@ -96,6 +96,8 @@ fn skip_header(data: &[u8], start: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::deflate::MAX_DISTANCE;
+	use crate::plain::repeat_after;
 
 	#[test]
 	fn level_zero_stores_inside_the_wrapper() {
@@ -151,6 +153,80 @@ mod tests {
 		// Something that isn't another member is ignored.
 		gz.extend([0, 0, 0]);
 		assert_eq!(decompress(&gz, 100).unwrap(), b"hello world");
+	}
+
+	/// A member that says its deflate data `body` decompresses to `contents`.
+	fn member(body: &[u8], contents: &[u8]) -> Vec<u8> {
+		[&compress(b"", Level::DEFAULT)[..10], body, &crc32(contents).to_le_bytes(), &(contents.len() as u32).to_le_bytes()].concat()
+	}
+
+	/// What `literals` are and what a repeat of 3 bytes from `distance` back adds, after `before`.
+	fn with_repeat(before: &[u8], literals: &[u8], distance: usize) -> Vec<u8> {
+		let mut all = [before, literals].concat();
+		for _ in 0..3 {
+			all.push(all[all.len() - distance]);
+		}
+		all.split_off(before.len())
+	}
+
+	/// What may come before a member: a few bytes, and more than a window, each also with an empty
+	/// member after it.
+	fn earlier_members() -> Vec<(Vec<u8>, Vec<u8>)> {
+		let long: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+		let mut earlier = Vec::new();
+		for before in [b"abcdef".to_vec(), long] {
+			let gz = compress(&before, Level::DEFAULT);
+			earlier.push(([&gz[..], &compress(b"", Level::DEFAULT)].concat(), before.clone()));
+			earlier.push((gz, before));
+		}
+		earlier
+	}
+
+	/// What follows the last member decides whether its symbols are decoded near the input's end.
+	const AFTER: [usize; 4] = [0, 1, 8, 40];
+
+	#[test]
+	fn a_member_cannot_repeat_the_one_before() {
+		for (earlier, before) in earlier_members() {
+			for literals in [&b""[..], b"xy", &[b'z'; 300]] {
+				for distance in [literals.len() + 1, (literals.len() + before.len()).min(MAX_DISTANCE)] {
+					// All but the distance is right: the checksum and length are those of the repeat.
+					let last = member(&repeat_after(literals, distance), &with_repeat(&before, literals, distance));
+					let Err(Error::Corrupt { offset, fault: Fault::DistanceBeforeStart }) = decompress(&last, 1 << 20) else {
+						panic!("{distance} back after {} bytes, in the only member", literals.len());
+					};
+					for after in AFTER {
+						let gz = [&earlier[..], &last, &vec![0; after]].concat();
+						assert_eq!(
+							decompress(&gz, 1 << 20).map(|out| out.len()),
+							Err(Error::corrupt(earlier.len() + offset, Fault::DistanceBeforeStart)),
+							"{distance} back after {} bytes, {} bytes before the member, {after} after it",
+							literals.len(),
+							before.len()
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_member_can_repeat_from_its_own_start() {
+		for (earlier, before) in earlier_members() {
+			for len in [1, 2, 300, MAX_DISTANCE] {
+				let literals: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+				let contents = with_repeat(b"", &literals, len);
+				let expected = [&before[..], &contents].concat();
+				for after in AFTER {
+					let gz = [&earlier[..], &member(&repeat_after(&literals, len), &contents), &vec![0; after]].concat();
+					for max_len in [expected.len(), 1 << 20] {
+						assert!(decompress(&gz, max_len).as_ref() == Ok(&expected), "{len} back, {} bytes before the member, {after} after it", before.len());
+					}
+					let max_len = expected.len() - 1;
+					assert_eq!(decompress(&gz, max_len), Err(Error::TooLarge { limit: max_len }));
+				}
+			}
+		}
 	}
 
 	#[test]

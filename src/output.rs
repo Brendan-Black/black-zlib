@@ -9,22 +9,26 @@ const MOST_AHEAD: usize = 1 << 14;
 /// How many bytes a repeat is copied by.
 const STEP: usize = 16;
 
-/// The output so far, and the room after it.
+/// One deflate stream's output so far, and the room after it. Lengths and positions count from the
+/// stream's own start, so that no repeat reaches what was in the vector before.
 pub(crate) struct Output {
-	/// The output, then bytes of no meaning to be overwritten.
+	/// What was there before, the output, then bytes of no meaning to be overwritten.
 	bytes: Vec<u8>,
+	/// Where the output starts in `bytes`.
+	start: usize,
 	len: usize,
 }
 
 impl Output {
-	/// Go on after the output `bytes` hold.
+	/// Put a stream's output after what `bytes` hold, which stays as it is.
 	pub(crate) fn after(bytes: Vec<u8>) -> Output {
-		Output { len: bytes.len(), bytes }
+		Output { start: bytes.len(), len: 0, bytes }
 	}
 
+	/// What was there before, and the output after it.
 	pub(crate) fn into_bytes(self) -> Vec<u8> {
 		let mut bytes = self.bytes;
-		bytes.truncate(self.len);
+		bytes.truncate(self.start + self.len);
 		bytes
 	}
 
@@ -33,7 +37,7 @@ impl Output {
 	}
 
 	pub(crate) fn written(&self) -> &[u8] {
-		&self.bytes[..self.len]
+		&self.bytes[self.start..][..self.len]
 	}
 
 	pub(crate) fn reserve(&mut self, more: usize) {
@@ -43,21 +47,22 @@ impl Output {
 	/// Make room for at least `more` bytes, or for as many as `limit` bytes of output leave.
 	#[inline]
 	pub(crate) fn make_room(&mut self, more: usize, limit: usize) {
-		if self.bytes.len() < limit && self.bytes.len() - self.len < more {
+		let filled = self.bytes.len() - self.start;
+		if filled < limit && filled - self.len < more {
 			let ahead = self.len.clamp(FEWEST_AHEAD, MOST_AHEAD).max(more);
-			self.bytes.resize(limit.min(self.bytes.len().saturating_add(ahead)), 0);
+			self.bytes.resize(self.start + limit.min(filled.saturating_add(ahead)), 0);
 		}
 	}
 
 	/// The output with its room, and the output's length, to write in place.
 	#[inline]
 	pub(crate) fn parts(&mut self) -> (&mut [u8], &mut usize) {
-		(&mut self.bytes, &mut self.len)
+		(&mut self.bytes[self.start..], &mut self.len)
 	}
 
 	/// Append `more`, whether or not there is room for it.
 	pub(crate) fn extend(&mut self, more: &[u8]) {
-		let room = &mut self.bytes[self.len..];
+		let room = &mut self.bytes[self.start + self.len..];
 		let (fits, rest) = more.split_at(room.len().min(more.len()));
 		room[..fits.len()].copy_from_slice(fits);
 		self.bytes.extend_from_slice(rest);
@@ -66,7 +71,8 @@ impl Output {
 
 	/// Drop all but the last `kept` bytes.
 	pub(crate) fn keep_last(&mut self, kept: usize) {
-		self.bytes.copy_within(self.len - kept..self.len, 0);
+		let end = self.start + self.len;
+		self.bytes.copy_within(end - kept..end, self.start);
 		self.len = kept;
 	}
 }
@@ -133,17 +139,17 @@ mod tests {
 	#[test]
 	fn room_is_made_up_to_the_limit_and_filled_first() {
 		let mut out = Output::after(b"before".to_vec());
-		out.make_room(5, 10);
-		assert_eq!(out.parts().0.len(), 10, "no more than the limit");
+		out.make_room(5, 4);
+		assert_eq!(out.parts().0.len(), 4, "no more than the limit");
 		out.extend(b"12");
-		out.make_room(5, 9);
-		assert_eq!(out.parts().0.len(), 10, "a lower limit takes nothing away");
+		out.make_room(5, 3);
+		assert_eq!(out.parts().0.len(), 4, "a lower limit takes nothing away");
 		out.extend(b"345678");
-		assert_eq!(out.written(), b"before12345678", "past the room there was");
+		assert_eq!(out.written(), b"12345678", "past the room there was");
 		out.make_room(258, usize::MAX);
-		assert!(out.parts().0.len() >= 14 + 258);
+		assert!(out.parts().0.len() >= 8 + 258);
 		out.keep_last(3);
 		assert_eq!(out.written(), b"678");
-		assert_eq!(out.into_bytes(), b"678");
+		assert_eq!(out.into_bytes(), b"before678", "what was there before stays");
 	}
 }
