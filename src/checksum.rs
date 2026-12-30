@@ -16,7 +16,27 @@ const fn crc_table() -> [u32; 256] {
 	table
 }
 
-static CRC_TABLE: [u32; 256] = crc_table();
+/// How many bytes a CRC-32 step takes.
+const CRC_STEP: usize = 8;
+
+/// `CRC_TABLES[k][x]` is what the byte `x` adds to the CRC-32 once `k` more bytes have followed
+/// it, so a step looks its bytes up all at once, not each after the one before (Kounavis and
+/// Berry, "A systematic approach to building high performance software-based CRC generators",
+/// 2005).
+static CRC_TABLES: [[u32; 256]; CRC_STEP] = {
+	let mut tables = [crc_table(); CRC_STEP];
+	let mut k = 1;
+	while k < CRC_STEP {
+		let mut x = 0;
+		while x < 256 {
+			let c = tables[k - 1][x];
+			tables[k][x] = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+			x += 1;
+		}
+		k += 1;
+	}
+	tables
+};
 
 /// CRC-32 (the ISO-HDLC one gzip, zip and PNG use) of `data`.
 pub fn crc32(data: &[u8]) -> u32 {
@@ -26,8 +46,13 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// Continue a CRC-32: `crc32_update(crc32(a), b) == crc32(a ++ b)`.
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
 	let mut c = !crc;
-	for &b in data {
-		c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+	let (steps, rest) = data.as_chunks::<CRC_STEP>();
+	for step in steps {
+		let mixed = (u64::from_le_bytes(*step) ^ u64::from(c)).to_le_bytes();
+		c = mixed.iter().zip(CRC_TABLES.iter().rev()).fold(0, |sum, (&x, table)| sum ^ table[usize::from(x)]);
+	}
+	for &x in rest {
+		c = CRC_TABLES[0][((c ^ u32::from(x)) & 0xFF) as usize] ^ (c >> 8);
 	}
 	!c
 }
@@ -54,6 +79,10 @@ const ADLER_BLOCK: usize = {
 	n as usize
 };
 
+/// How many bytes Adler-32 sums at once. [`ADLER_BLOCK`] is a multiple of it, so only the last
+/// block leaves bytes to sum one by one.
+const ADLER_STEP: usize = 16;
+
 /// Adler-32 of `data`.
 pub fn adler32(data: &[u8]) -> u32 {
 	adler32_update(1, data)
@@ -64,7 +93,27 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
 	// Reduced first, so the block bound holds even for a value that was never an Adler-32.
 	let (mut a, mut b) = ((adler & 0xFFFF) % ADLER_MODULUS, (adler >> 16) % ADLER_MODULUS);
 	for block in data.chunks(ADLER_BLOCK) {
-		for &x in block {
+		let (steps, rest) = block.as_chunks::<ADLER_STEP>();
+		if !steps.is_empty() {
+			// By place in the step: the sum of the bytes there, and the sum of what that was
+			// before each step.
+			let (mut sums, mut earlier) = ([0u32; ADLER_STEP], [0u32; ADLER_STEP]);
+			for step in steps {
+				for ((sum, earlier), &x) in sums.iter_mut().zip(&mut earlier).zip(step) {
+					*earlier += *sum;
+					*sum += u32::from(x);
+				}
+			}
+			// The second sum takes the first as it was once for every byte, and each byte once
+			// for itself and once for every byte after it: those of its own step, and all of the
+			// later steps.
+			b += (steps.len() * ADLER_STEP) as u32 * a + ADLER_STEP as u32 * earlier.iter().sum::<u32>();
+			for (sum, times) in sums.iter().zip((1..=ADLER_STEP as u32).rev()) {
+				a += sum;
+				b += times * sum;
+			}
+		}
+		for &x in rest {
 			a += u32::from(x);
 			b += a;
 		}
@@ -111,6 +160,23 @@ mod tests {
 		for len in [n - 1, n, n + 1, 3 * n + 7, 100_000] {
 			let data = vec![0xFF; len];
 			assert_eq!(adler32(&data), adler32_slow(&data), "{len} bytes");
+		}
+	}
+
+	/// CRC-32 a bit at a time, from its polynomial.
+	fn crc32_slow(data: &[u8]) -> u32 {
+		!data.iter().fold(!0, |c, &x| (0..8).fold(c ^ u32::from(x), |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }))
+	}
+
+	#[test]
+	fn steps_agree_with_a_byte_at_a_time_at_every_length() {
+		let data: Vec<u8> = (0..200u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 21) as u8).collect();
+		for start in 0..9 {
+			for end in start..data.len() {
+				let part = &data[start..end];
+				assert_eq!(adler32(part), adler32_slow(part), "Adler-32 of {start}..{end}");
+				assert_eq!(crc32(part), crc32_slow(part), "CRC-32 of {start}..{end}");
+			}
 		}
 	}
 
