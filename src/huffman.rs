@@ -209,7 +209,6 @@ impl Entry {
 
 /// A code ready for decoding, of at most `SYMBOLS` symbols, with a table of at most `PLACES`
 /// places, a power of two. It may be [`read`](Self::read) into again and again.
-#[derive(Clone)]
 pub(crate) struct Decoder<const PLACES: usize, const SYMBOLS: usize> {
 	/// By the next input bits, as many as `mask` has: the code they start with, if it's no longer
 	/// than that. Places past `mask` hold nothing of use.

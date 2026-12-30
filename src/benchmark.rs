@@ -7,6 +7,7 @@
 //!
 //! `benchmark::choose` searches the settings and prints a new `LEVELS`; `benchmark::compare`
 //! measures the levels as they are and prints the table the README records.
+//! `benchmark::decompress` needs no git, and prints how fast streams of each size decompress.
 //!
 //! The corpus is fixed: the files committed under `bench/corpus` (source code and prose from
 //! the black crates and gowonow, and a small executable built from Rust), and files generated
@@ -479,4 +480,44 @@ fn compare() {
 	}
 	println!();
 	println!("Knee of size against time (the default level): {knee}");
+}
+
+/// How fast streams of each size decompress: a second or so, and needs nothing but the corpus.
+#[test]
+#[ignore = "a benchmark: only for reading its figures"]
+fn decompress() {
+	/// Rounds over every kind, taken in turn so that other work on the machine hits them alike.
+	const ROUNDS: usize = 40;
+	if cfg!(debug_assertions) {
+		panic!("run the benchmark with --release");
+	}
+	let samples = corpus();
+	let sized = |least: usize, most: usize| samples.iter().map(|s| &s.data[..]).filter(|d| (least..=most).contains(&d.len())).collect::<Vec<_>>();
+	let texts = sized(1, 1 << 16);
+	let kinds = [
+		("pieces of 40 bytes", texts.iter().flat_map(|d| d.chunks(40)).step_by(20).collect()),
+		("pieces of 250 bytes", texts.iter().flat_map(|d| d.chunks(250)).step_by(5).collect()),
+		("files under 4 KiB", sized(1, (4 << 10) - 1)),
+		("files of 4 to 64 KiB", sized(4 << 10, 1 << 16)),
+		("larger files", sized((1 << 16) + 1, usize::MAX)),
+	];
+	let mut rows = kinds.map(|(name, kind)| {
+		let streams: Vec<(Vec<u8>, usize)> = kind.iter().map(|d| (zlib::compress(d, Level::DEFAULT), d.len())).collect();
+		(name, streams, Duration::MAX)
+	});
+	for _ in 0..ROUNDS {
+		for (_, streams, least) in &mut rows {
+			let start = Instant::now();
+			for (stream, len) in &*streams {
+				std::hint::black_box(zlib::decompress(stream, *len).expect("a stream just made is good"));
+			}
+			*least = start.elapsed().min(*least);
+		}
+	}
+	println!("| Streams | count | ns a stream | MB/s |");
+	println!("|---|---|---|---|");
+	for (name, streams, least) in rows {
+		let bytes = streams.iter().map(|(_, len)| len).sum();
+		println!("| {name} | {} | {:.0} | {:.0} |", streams.len(), least.as_secs_f64() * 1e9 / streams.len() as f64, mb_per_s(bytes, least));
+	}
 }

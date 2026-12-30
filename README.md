@@ -62,9 +62,28 @@ each time the least of five runs:
 
 Levels 8 and 9 have the same settings: nothing deeper stayed quicker than git at level 9.
 
+## Decompression speed
+
+`benchmark::decompress`, run the same way, prints how fast streams of each size decompress. The
+table compares with zlib 1.3.1 (Debian's library, called with `inflateInit`, one `inflate` and
+`inflateEnd` for each stream) and with version 0.3.0, on one thread of the same machine, 2026-12-29:
+the least CPU time of many rounds, the three taken in turn. The pack is that of a generated
+repository of 100,000 commits.
+
+| Streams | count | mean bytes, decompressed | 0.3.0 ns | ours ns | zlib ns | ours / zlib |
+|---|---|---|---|---|---|---|
+| all entries of a git pack | 401038 | 136 | 780 | 439 | 661 | 0.66 |
+| its commits | 100000 | 315 | 2264 | 1274 | 1907 | 0.67 |
+| its deltas | 295735 | 44 | 178 | 113 | 160 | 0.70 |
+| corpus files under 4 KiB | 62 | 1352 | 6194 | 2636 | 5123 | 0.51 |
+| corpus files of 4 to 64 KiB | 42 | 20976 | 53076 | 25385 | 47993 | 0.53 |
+| the 6 MiB log | 1 | 6291488 | 11774173 | 6469485 | 9744017 | 0.66 |
+
 ## Tests
 
-`cargo test` runs everywhere. `tests/gzip_crosscheck.rs` also checks this crate against the
+`cargo test` runs everywhere. The decoder is checked against a plain one that reads a bit and writes a
+byte at a time (`src/plain.rs`), on generated streams of every shape, good, damaged, cut short and
+bounded. `tests/gzip_crosscheck.rs` also checks this crate against the
 system's `gzip` both ways, and skips itself where gzip isn't installed (as on Windows).
 `tests/git_crosscheck.rs` checks the zlib module against git's loose objects: git's at every
 level must decompress here, and git must read and `fsck` the streams compressed here. It
