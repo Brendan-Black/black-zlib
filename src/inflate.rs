@@ -3,12 +3,9 @@
 //! the incremental ones run it again for each piece.
 
 use crate::bits::BitReader;
-use crate::deflate::{
-	CODE_LENGTH_ORDER, DISTANCE_EXTRA_BITS, DISTANCE_FIRST, DISTANCE_SYMBOLS, END_OF_BLOCK, FIXED_DISTANCE_LENGTH, LENGTH_EXTRA_BITS, LENGTH_FIRST,
-	LITERAL_SYMBOLS, fixed_literal_lengths,
-};
+use crate::deflate::{CODE_LENGTH_ORDER, DISTANCE_SYMBOLS, END_OF_BLOCK, FIXED_DISTANCE_LENGTH, LITERAL_SYMBOLS, fixed_literal_lengths};
 use crate::error::Fault;
-use crate::huffman::{CodeKind, Decoder, MAX_BITS};
+use crate::huffman::{CodeKind, Decoder, DistanceDecoder, Entry, LengthsDecoder, LiteralDecoder, MAX_BITS};
 use crate::{Error, Result};
 
 /// How much output to make room for at the start: all of it when the limit is the size the
@@ -50,6 +47,8 @@ pub(crate) struct Inflater {
 	state: State,
 	/// The current block is the final one.
 	last: bool,
+	/// The codes of the last dynamic block, which the next one's are read over.
+	dynamic: Option<Box<DynamicCodes>>,
 }
 
 enum State {
@@ -62,7 +61,7 @@ enum State {
 	/// A dynamic block's HLIT, HDIST and HCLEN.
 	CodeCounts,
 	CodeLengthLengths(CodeLengthLengths),
-	CodeLengths(Box<CodeLengths>),
+	CodeLengths(CodeLengths),
 	Symbols(Codes),
 	Ended,
 }
@@ -79,23 +78,41 @@ struct CodeLengthLengths {
 
 /// The code lengths of a dynamic block's two codes, part read.
 struct CodeLengths {
-	decoder: Decoder,
 	literals: usize,
 	/// Literal/length and distance codes together.
 	total: usize,
 	read: usize,
-	lens: [u8; LITERAL_SYMBOLS + DISTANCE_SYMBOLS],
 }
 
-/// A block's literal/length and distance codes.
+/// Which literal/length and distance codes a block has.
+#[derive(Clone, Copy)]
 enum Codes {
 	Fixed,
-	Dynamic(Box<(Decoder, Decoder)>),
+	Dynamic,
+}
+
+/// A dynamic block's code lengths and codes.
+struct DynamicCodes {
+	lens: [u8; LITERAL_SYMBOLS + DISTANCE_SYMBOLS],
+	lengths: LengthsDecoder,
+	literals: LiteralDecoder,
+	distances: DistanceDecoder,
+}
+
+impl DynamicCodes {
+	fn empty() -> DynamicCodes {
+		DynamicCodes {
+			lens: [0; LITERAL_SYMBOLS + DISTANCE_SYMBOLS],
+			lengths: Decoder::empty(CodeKind::CodeLengths),
+			literals: Decoder::empty(CodeKind::Literals),
+			distances: Decoder::empty(CodeKind::Distances),
+		}
+	}
 }
 
 impl Inflater {
 	pub(crate) fn new() -> Inflater {
-		Inflater { state: State::BlockStart, last: false }
+		Inflater { state: State::BlockStart, last: false, dynamic: None }
 	}
 
 	/// Decode from `r`, appending to `out`, until the final block ends or a bound is reached.
@@ -146,17 +163,21 @@ impl Inflater {
 					self.state = State::CodeLengthLengths(CodeLengthLengths { literals, distances, sent, read: 0, lens: [0; 19] });
 				}
 				State::CodeLengthLengths(part) => {
-					let lengths = part.read_on(r)?;
-					self.state = State::CodeLengths(Box::new(lengths));
+					let codes = self.dynamic.get_or_insert_with(|| Box::new(DynamicCodes::empty()));
+					let lengths = part.read_on(r, codes)?;
+					self.state = State::CodeLengths(lengths);
 				}
 				State::CodeLengths(part) => {
-					let codes = part.read_on(r)?;
-					self.state = State::Symbols(Codes::Dynamic(Box::new(codes)));
+					part.read_on(r, self.dynamic.as_mut().expect("the code-length code was read into it"))?;
+					self.state = State::Symbols(Codes::Dynamic);
 				}
 				State::Symbols(codes) => {
 					let (lit, dist) = match codes {
 						Codes::Fixed => fixed_codes(),
-						Codes::Dynamic(codes) => (&codes.0, &codes.1),
+						Codes::Dynamic => {
+							let codes = self.dynamic.as_ref().expect("the block's codes were read into it");
+							(&codes.literals, &codes.distances)
+						}
 					};
 					if inflate_symbols(r, out, lit, dist, bounds)? == BlockPart::Whole {
 						self.end_block();
@@ -172,26 +193,26 @@ impl Inflater {
 }
 
 impl CodeLengthLengths {
-	/// Read the rest, giving the decoder for the code lengths they describe.
-	fn read_on(&mut self, r: &mut BitReader) -> Result<CodeLengths> {
+	/// Read the rest, and the code they describe into `codes`.
+	fn read_on(&mut self, r: &mut BitReader, codes: &mut DynamicCodes) -> Result<CodeLengths> {
 		while self.read < self.sent {
 			self.lens[CODE_LENGTH_ORDER[self.read]] = r.bits(3)? as u8;
 			self.read += 1;
 		}
-		let decoder = Decoder::new(&self.lens, CodeKind::CodeLengths).map_err(|f| Error::corrupt(r.used(), f))?;
+		codes.lengths.read(&self.lens).map_err(|f| Error::corrupt(r.used(), f))?;
 		let total = self.literals + self.distances;
-		Ok(CodeLengths { decoder, literals: self.literals, total, read: 0, lens: [0; LITERAL_SYMBOLS + DISTANCE_SYMBOLS] })
+		Ok(CodeLengths { literals: self.literals, total, read: 0 })
 	}
 }
 
 impl CodeLengths {
-	/// Read the rest (RFC 1951 §3.2.7), giving the block's literal/length and distance codes.
-	fn read_on(&mut self, r: &mut BitReader) -> Result<(Decoder, Decoder)> {
-		let lens = &mut self.lens[..self.total];
+	/// Read the rest (RFC 1951 §3.2.7), and the block's literal/length and distance codes into `codes`.
+	fn read_on(&mut self, r: &mut BitReader, codes: &mut DynamicCodes) -> Result<()> {
+		let lens = &mut codes.lens[..self.total];
 		while self.read < lens.len() {
 			let i = self.read;
 			let (value, repeat) = r.step(|r| {
-				Ok(match self.decoder.decode(r)? {
+				Ok(match codes.lengths.decode(r)?.value() {
 					sym @ 0..=15 => (sym as u8, 1),
 					16 => {
 						let Some(&earlier) = i.checked_sub(1).map(|p| &lens[p]) else {
@@ -212,19 +233,19 @@ impl CodeLengths {
 		if lens[END_OF_BLOCK] == 0 {
 			return Err(Error::corrupt(r.used(), Fault::NoEndOfBlock));
 		}
-		let lit = Decoder::new(&lens[..self.literals], CodeKind::Literals).map_err(|f| Error::corrupt(r.used(), f))?;
-		let dist = Decoder::new(&lens[self.literals..], CodeKind::Distances).map_err(|f| Error::corrupt(r.used(), f))?;
-		Ok((lit, dist))
+		codes.literals.read(&lens[..self.literals]).map_err(|f| Error::corrupt(r.used(), f))?;
+		codes.distances.read(&lens[self.literals..]).map_err(|f| Error::corrupt(r.used(), f))
 	}
 }
 
 /// The fixed codes, built once. The distance code has all 32 symbols so that it's complete;
 /// 30 and 31 decode, and are refused as symbols.
-fn fixed_codes() -> (&'static Decoder, &'static Decoder) {
-	static FIXED: std::sync::OnceLock<(Decoder, Decoder)> = std::sync::OnceLock::new();
+fn fixed_codes() -> (&'static LiteralDecoder, &'static DistanceDecoder) {
+	static FIXED: std::sync::OnceLock<(LiteralDecoder, DistanceDecoder)> = std::sync::OnceLock::new();
 	let (lit, dist) = FIXED.get_or_init(|| {
-		let lit = Decoder::new(&fixed_literal_lengths(), CodeKind::Literals).expect("the fixed literal/length code is complete");
-		let dist = Decoder::new(&[FIXED_DISTANCE_LENGTH; 32], CodeKind::Distances).expect("the fixed distance code is complete");
+		let (mut lit, mut dist) = (Decoder::empty(CodeKind::Literals), Decoder::empty(CodeKind::Distances));
+		lit.read(&fixed_literal_lengths()).expect("the fixed literal/length code is complete");
+		dist.read(&[FIXED_DISTANCE_LENGTH; 32]).expect("the fixed distance code is complete");
 		(lit, dist)
 	});
 	(lit, dist)
@@ -243,7 +264,7 @@ enum BlockPart {
 }
 
 /// Decode a block's symbols into `out`, returning early once it holds at least `bounds.stop` bytes.
-fn inflate_symbols(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &Decoder, bounds: Bounds) -> Result<BlockPart> {
+fn inflate_symbols(r: &mut BitReader, out: &mut Vec<u8>, lit: &LiteralDecoder, dist: &DistanceDecoder, bounds: Bounds) -> Result<BlockPart> {
 	let too_large = Error::TooLarge { limit: bounds.max_len };
 	loop {
 		if out.len() >= bounds.stop {
@@ -252,18 +273,18 @@ fn inflate_symbols(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &D
 		r.fill(MOST_SYMBOL_BITS);
 		// Only near the end of the input can it run out inside a symbol.
 		let mark = if r.n < MOST_SYMBOL_BITS { Some(r.mark()) } else { None };
-		let sym = lit.decode(r)? as usize;
-		if sym < 256 {
+		let symbol = lit.decode(r)?;
+		if symbol.is_literal() {
 			if out.len() >= bounds.max_len {
 				return Err(too_large);
 			}
-			out.push(sym as u8);
+			out.push(symbol.value() as u8);
 			continue;
 		}
-		if sym == END_OF_BLOCK {
+		if symbol.is_end_of_block() {
 			return Ok(BlockPart::Whole);
 		}
-		let (len, d) = match read_repeat(r, sym, dist) {
+		let (len, d) = match read_repeat(r, symbol, dist) {
 			Ok(repeat) => repeat,
 			Err(error) => {
 				if let (Error::CutShort { .. }, Some(mark)) = (&error, mark) {
@@ -296,17 +317,14 @@ fn inflate_symbols(r: &mut BitReader, out: &mut Vec<u8>, lit: &Decoder, dist: &D
 	}
 }
 
-/// The rest of the repeat that literal/length symbol `sym` starts: its length and distance.
-#[inline(always)]
-fn read_repeat(r: &mut BitReader, sym: usize, dist: &Decoder) -> Result<(usize, usize)> {
-	let lc = sym - 257;
-	if lc >= LENGTH_FIRST.len() {
-		return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
-	}
-	let len = LENGTH_FIRST[lc] as usize + r.bits(LENGTH_EXTRA_BITS[lc] as u32)? as usize;
-	let dc = dist.decode(r)? as usize;
-	if dc >= DISTANCE_SYMBOLS {
-		return Err(Error::corrupt(r.used(), Fault::InvalidSymbol));
-	}
-	Ok((len, DISTANCE_FIRST[dc] as usize + r.bits(DISTANCE_EXTRA_BITS[dc] as u32)? as usize))
+/// The rest of the repeat that the literal/length symbol `length` starts: its length and distance.
+fn read_repeat(r: &mut BitReader, length: Entry, dist: &DistanceDecoder) -> Result<(usize, usize)> {
+	let count = with_extra(r, length)?;
+	let distance = dist.decode(r)?;
+	Ok((count, with_extra(r, distance)?))
+}
+
+/// The length or distance that `symbol` and the extra bits after it give.
+fn with_extra(r: &mut BitReader, symbol: Entry) -> Result<usize> {
+	if symbol.is_repeat() { Ok(symbol.value() + r.bits(symbol.extra_bits())? as usize) } else { Err(Error::corrupt(r.used(), Fault::InvalidSymbol)) }
 }

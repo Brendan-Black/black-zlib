@@ -1160,7 +1160,7 @@ mod tests {
 		for &b in &data {
 			freq[b as usize] += 1;
 		}
-		assert!(code_lengths(&freq, 15).iter().any(|&l| u32::from(l) > crate::huffman::TABLE_BITS));
+		assert!(code_lengths(&freq, 15).iter().any(|&l| u32::from(l) > crate::huffman::LiteralDecoder::TABLE_BITS));
 		let raw = deflate(&data, Level::new(1).unwrap());
 		assert_eq!(inflate(&raw, data.len()).as_deref(), Ok(&data[..]));
 		// Cut anywhere, it's an error and never a panic.
