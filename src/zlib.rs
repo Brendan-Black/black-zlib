@@ -7,6 +7,7 @@ use crate::bits::{BitReader, Held};
 use crate::checksum::{adler32, adler32_update};
 use crate::deflate::{Deflater, Level, MAX_DISTANCE, deflate};
 use crate::inflate::{Bounds, FIRST_RESERVE, Inflater, Stopped, inflate_into};
+use crate::output::Output;
 use crate::{Check, Error, Fault, Result, Unsupported};
 
 /// CMF and FLG.
@@ -163,7 +164,7 @@ pub struct Decompressor {
 	/// How many bytes of the stream have been taken.
 	taken: usize,
 	/// The last of the output: at least [`WINDOW`] bytes of it, if there were as many.
-	out: Vec<u8>,
+	out: Output,
 	/// How much output came before `out`.
 	dropped: usize,
 	/// Of the output so far.
@@ -212,7 +213,7 @@ impl Decompressor {
 			inflater: Inflater::new(),
 			held: Held::default(),
 			taken: 0,
-			out: Vec::new(),
+			out: Output::after(Vec::new()),
 			dropped: 0,
 			adler: adler32(&[]),
 			max_len,
@@ -228,7 +229,7 @@ impl Decompressor {
 		}
 		if self.out.len() > WINDOW + OUTPUT_PIECE {
 			let old = self.out.len() - WINDOW;
-			self.out.drain(..old);
+			self.out.keep_last(WINDOW);
 			self.dropped += old;
 		}
 		let start = self.out.len();
@@ -248,7 +249,7 @@ impl Decompressor {
 				Status::HasMore
 			}
 		};
-		Ok(Piece { output: &self.out[start..], used, status })
+		Ok(Piece { output: &self.out.written()[start..], used, status })
 	}
 
 	/// Say that the input is over: [`Error::CutShort`] unless the stream ended.
@@ -280,7 +281,7 @@ impl Decompressor {
 					let start = self.out.len();
 					let bounds = Bounds { max_len: self.max_len - self.dropped, stop: start + OUTPUT_PIECE };
 					let ran = self.inflater.run(r, &mut self.out, bounds);
-					self.adler = adler32_update(self.adler, &self.out[start..]);
+					self.adler = adler32_update(self.adler, &self.out.written()[start..]);
 					match ran {
 						Ok(Stopped::Full) => return Ok(Status::HasMore),
 						Ok(Stopped::Ended) => {

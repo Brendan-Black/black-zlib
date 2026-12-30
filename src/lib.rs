@@ -27,6 +27,9 @@ mod error;
 pub mod gzip;
 mod huffman;
 mod inflate;
+mod output;
+#[cfg(test)]
+mod plain;
 pub mod zlib;
 
 pub use deflate::Level;

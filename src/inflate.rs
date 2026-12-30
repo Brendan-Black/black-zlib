@@ -2,10 +2,11 @@
 //! runs out, and goes on from there. The whole-buffer calls run it once over all the input;
 //! the incremental ones run it again for each piece.
 
-use crate::bits::BitReader;
-use crate::deflate::{CODE_LENGTH_ORDER, DISTANCE_SYMBOLS, END_OF_BLOCK, FIXED_DISTANCE_LENGTH, LITERAL_SYMBOLS, fixed_literal_lengths};
+use crate::bits::{BitReader, Mark};
+use crate::deflate::{CODE_LENGTH_ORDER, DISTANCE_SYMBOLS, END_OF_BLOCK, FIXED_DISTANCE_LENGTH, LITERAL_SYMBOLS, LONGEST_MATCH, fixed_literal_lengths};
 use crate::error::Fault;
-use crate::huffman::{CodeKind, Decoder, DistanceDecoder, Entry, LengthsDecoder, LiteralDecoder, MAX_BITS};
+use crate::huffman::{CodeKind, Decoder, DistanceDecoder, Entry, LengthsDecoder, LiteralDecoder};
+use crate::output::{Output, repeat};
 use crate::{Error, Result};
 
 /// How much output to make room for at the start: all of it when the limit is the size the
@@ -19,9 +20,12 @@ pub(crate) const FIRST_RESERVE: usize = 1 << 16;
 /// `data`.
 pub(crate) fn inflate_into(data: &[u8], start: usize, out: &mut Vec<u8>, max_len: usize, stop: usize) -> Result<usize> {
 	let mut r = BitReader::new(data, start);
-	out.reserve(max_len.min(stop).saturating_sub(out.len()).min(FIRST_RESERVE));
-	Inflater::new().run(&mut r, out, Bounds { max_len, stop })?;
-	Ok(r.used())
+	let bounds = Bounds { max_len, stop };
+	let mut output = Output::after(std::mem::take(out));
+	output.reserve(bounds.room_limit().saturating_sub(output.len()).min(FIRST_RESERVE));
+	let ran = Inflater::new().run(&mut r, &mut output, bounds);
+	*out = output.into_bytes();
+	ran.map(|_| r.used())
 }
 
 /// How long the output may get.
@@ -31,6 +35,13 @@ pub(crate) struct Bounds {
 	pub(crate) max_len: usize,
 	/// At this length or more, the machine stops and can go on later.
 	pub(crate) stop: usize,
+}
+
+impl Bounds {
+	/// The most output there can be: a repeat may start just short of `stop`.
+	fn room_limit(self) -> usize {
+		self.max_len.min(self.stop.saturating_add(LONGEST_MATCH))
+	}
 }
 
 /// Why the machine stopped.
@@ -118,7 +129,7 @@ impl Inflater {
 	/// Decode from `r`, appending to `out`, until the final block ends or a bound is reached.
 	/// [`Error::CutShort`] leaves everything as it was before the step that needed more input,
 	/// so the caller may run it again once there is some.
-	pub(crate) fn run(&mut self, r: &mut BitReader, out: &mut Vec<u8>, bounds: Bounds) -> Result<Stopped> {
+	pub(crate) fn run(&mut self, r: &mut BitReader, out: &mut Output, bounds: Bounds) -> Result<Stopped> {
 		loop {
 			match &mut self.state {
 				State::Ended => return Ok(Stopped::Ended),
@@ -251,9 +262,6 @@ fn fixed_codes() -> (&'static LiteralDecoder, &'static DistanceDecoder) {
 	(lit, dist)
 }
 
-/// The most bits one symbol takes: a length code and its extra bits, a distance code and its.
-const MOST_SYMBOL_BITS: u32 = MAX_BITS + 5 + MAX_BITS + 13;
-
 /// How much of a block's symbols were decoded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockPart {
@@ -264,57 +272,134 @@ enum BlockPart {
 }
 
 /// Decode a block's symbols into `out`, returning early once it holds at least `bounds.stop` bytes.
-fn inflate_symbols(r: &mut BitReader, out: &mut Vec<u8>, lit: &LiteralDecoder, dist: &DistanceDecoder, bounds: Bounds) -> Result<BlockPart> {
-	let too_large = Error::TooLarge { limit: bounds.max_len };
+fn inflate_symbols(r: &mut BitReader, out: &mut Output, lit: &LiteralDecoder, dist: &DistanceDecoder, bounds: Bounds) -> Result<BlockPart> {
+	out.make_room(LONGEST_MATCH, bounds.room_limit());
 	loop {
+		if inflate_most_symbols(r, out, lit, dist, bounds) {
+			return Ok(BlockPart::Whole);
+		}
 		if out.len() >= bounds.stop {
 			return Ok(BlockPart::Start);
 		}
-		r.fill(MOST_SYMBOL_BITS);
-		// Only near the end of the input can it run out inside a symbol.
-		let mark = if r.n < MOST_SYMBOL_BITS { Some(r.mark()) } else { None };
-		let symbol = lit.decode(r)?;
-		if symbol.is_literal() {
-			if out.len() >= bounds.max_len {
-				return Err(too_large);
-			}
-			out.push(symbol.value() as u8);
-			continue;
-		}
-		if symbol.is_end_of_block() {
+		out.make_room(LONGEST_MATCH, bounds.room_limit());
+		if inflate_symbol(r, out, lit, dist, bounds)? {
 			return Ok(BlockPart::Whole);
 		}
-		let (len, d) = match read_repeat(r, symbol, dist) {
-			Ok(repeat) => repeat,
-			Err(error) => {
-				if let (Error::CutShort { .. }, Some(mark)) = (&error, mark) {
-					r.back_to(mark);
-				}
-				return Err(error);
-			}
-		};
-		if d > out.len() {
-			return Err(Error::corrupt(r.used(), Fault::DistanceBeforeStart));
+	}
+}
+
+/// Decode a block's symbols while there is input and room enough for any symbol, and say whether
+/// the block ended. Stops before a symbol that needs a closer look, whatever the reason, and
+/// leaves it to [`inflate_symbol`]: near the end of the input or the room, at a bound, and at
+/// damage.
+fn inflate_most_symbols(r: &mut BitReader, out: &mut Output, lit: &LiteralDecoder, dist: &DistanceDecoder, bounds: Bounds) -> bool {
+	let data = r.data;
+	// The bits from the input's next 8 bytes on make `n` 56 or more; see `BitReader::fill`.
+	let filled = |Mark { pos, buf, n }: Mark| {
+		let word = u64::from_le_bytes(*data.get(pos..)?.first_chunk()?);
+		Some(Mark { pos: pos + ((63 - n) / 8) as usize, buf: buf | word << n, n: n | 56 })
+	};
+	let past = |Mark { pos, buf, n }: Mark, bits: u32| Mark { pos, buf: buf >> bits, n: n - bits };
+	let (bytes, out_len) = out.parts();
+	let bytes_end = bytes.len().min(bounds.max_len);
+	let bytes = &mut bytes[..bytes_end];
+	let literals_end = bytes.len().min(bounds.stop);
+	let mut len = *out_len;
+	// Where the next symbol starts.
+	let mut at = r.mark();
+	let ended = loop {
+		let Some(mut ahead) = filled(at) else { break false };
+		if len >= literals_end {
+			break false;
 		}
-		if out.len() + len > bounds.max_len {
+		let mut entry = lit.find(ahead.buf);
+		// Three literals take at most 45 of the 56 bits.
+		if entry.is_literal() {
+			bytes[len] = entry.value() as u8;
+			len += 1;
+			ahead = past(ahead, entry.all_bits());
+			at = ahead;
+			if len >= literals_end {
+				break false;
+			}
+			entry = lit.find(ahead.buf);
+			if entry.is_literal() {
+				bytes[len] = entry.value() as u8;
+				len += 1;
+				ahead = past(ahead, entry.all_bits());
+				at = ahead;
+				if len >= literals_end {
+					break false;
+				}
+				entry = lit.find(ahead.buf);
+				if entry.is_literal() {
+					bytes[len] = entry.value() as u8;
+					len += 1;
+					at = past(ahead, entry.all_bits());
+					continue;
+				}
+			}
+		}
+		if !entry.is_repeat() {
+			if entry.is_end_of_block() {
+				at = past(ahead, entry.all_bits());
+				break true;
+			}
+			break false;
+		}
+		// At least 26 bits are left: enough for any length, not for the distance after it.
+		let count = entry.value_with_extra(ahead.buf);
+		let Some(ahead) = filled(past(ahead, entry.all_bits())) else { break false };
+		let entry = dist.find(ahead.buf);
+		let distance = entry.value_with_extra(ahead.buf);
+		if !entry.is_repeat() || distance > len || count > bytes.len() - len {
+			break false;
+		}
+		repeat(bytes, len, distance, count);
+		len += count;
+		at = past(ahead, entry.all_bits());
+	};
+	*out_len = len;
+	r.back_to(at);
+	ended
+}
+
+/// Decode one symbol into `out`, which has room for it if `bounds` do, and say whether it was the
+/// block's end.
+fn inflate_symbol(r: &mut BitReader, out: &mut Output, lit: &LiteralDecoder, dist: &DistanceDecoder, bounds: Bounds) -> Result<bool> {
+	let too_large = Error::TooLarge { limit: bounds.max_len };
+	let mark = r.mark();
+	let symbol = lit.decode(r)?;
+	let (bytes, len) = out.parts();
+	if symbol.is_literal() {
+		if *len >= bounds.max_len {
 			return Err(too_large);
 		}
-		let start = out.len() - d;
-		if d >= len {
-			out.extend_from_within(start..start + len);
-		} else if d == 1 {
-			let b = out[start];
-			out.resize(out.len() + len, b);
-		} else {
-			// Overlapping: the repeat is the last `d` bytes over and over.
-			let mut left = len;
-			while left > 0 {
-				let n = left.min(d);
-				out.extend_from_within(start..start + n);
-				left -= n;
-			}
-		}
+		bytes[*len] = symbol.value() as u8;
+		*len += 1;
+		return Ok(false);
 	}
+	if symbol.is_end_of_block() {
+		return Ok(true);
+	}
+	let (count, distance) = match read_repeat(r, symbol, dist) {
+		Ok(repeat) => repeat,
+		Err(error) => {
+			if matches!(error, Error::CutShort { .. }) {
+				r.back_to(mark);
+			}
+			return Err(error);
+		}
+	};
+	if distance > *len {
+		return Err(Error::corrupt(r.used(), Fault::DistanceBeforeStart));
+	}
+	if *len + count > bounds.max_len {
+		return Err(too_large);
+	}
+	repeat(bytes, *len, distance, count);
+	*len += count;
+	Ok(false)
 }
 
 /// The rest of the repeat that the literal/length symbol `length` starts: its length and distance.
@@ -327,4 +412,126 @@ fn read_repeat(r: &mut BitReader, length: Entry, dist: &DistanceDecoder) -> Resu
 /// The length or distance that `symbol` and the extra bits after it give.
 fn with_extra(r: &mut BitReader, symbol: Entry) -> Result<usize> {
 	if symbol.is_repeat() { Ok(symbol.value() + r.bits(symbol.extra_bits())? as usize) } else { Err(Error::corrupt(r.used(), Fault::InvalidSymbol)) }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::plain::{Decoded, Noise, decode, stream};
+	use crate::{checksum, zlib};
+
+	fn inflated(data: &[u8], max_len: usize, stop: usize) -> Decoded {
+		let mut output = Vec::new();
+		let (result, used) = match inflate_into(data, 0, &mut output, max_len, stop) {
+			Ok(used) => (Ok(()), used),
+			// Only the piecewise decompressor says what was used up to an error.
+			Err(error) => (Err(error), decode(data, max_len, stop).used),
+		};
+		Decoded { output, result, used }
+	}
+
+	/// Compare the decoders on `data` at every kind of bound, and give the plain one's answer
+	/// without any.
+	fn compare(data: &[u8], noise: &mut Noise, about: &str) -> Decoded {
+		let whole = decode(data, 1 << 20, usize::MAX);
+		assert_eq!(inflated(data, 1 << 20, usize::MAX), whole, "{about}");
+		let len = whole.output.len();
+		for (max_len, stop) in [
+			(len, usize::MAX),
+			(len.saturating_sub(1), usize::MAX),
+			(noise.below(len + 1), usize::MAX),
+			(len, noise.below(len + 1)),
+			(noise.below(len + 1), noise.below(len + 1)),
+		] {
+			assert_eq!(inflated(data, max_len, stop), decode(data, max_len, stop), "{about}, at most {max_len} bytes, stopping at {stop}");
+		}
+		whole
+	}
+
+	/// What the piecewise decompressor makes of `data` in a zlib stream, given in two pieces.
+	fn in_two(data: &[u8], cut: usize, max_len: usize) -> Decoded {
+		let mut decompressor = zlib::Decompressor::new(max_len);
+		let mut output = Vec::new();
+		let mut feed = || {
+			for mut piece in [&b"\x78\x9C"[..], &data[..cut], &data[cut..]] {
+				loop {
+					let got = decompressor.feed(piece)?;
+					output.extend_from_slice(got.output);
+					piece = &piece[got.used..];
+					match got.status {
+						zlib::Status::HasMore => {}
+						zlib::Status::NeedsInput => break,
+						zlib::Status::Ended => return Ok(()),
+					}
+				}
+			}
+			decompressor.finish()
+		};
+		let result = feed();
+		Decoded { output, result, used: decompressor.used() }
+	}
+
+	/// The same answer for the data inside a zlib stream, after its header.
+	fn wrapped(mut plain: Decoded) -> Decoded {
+		plain.used += 2;
+		plain.result = plain.result.map_err(|error| match error {
+			Error::Corrupt { offset, fault } => Error::corrupt(offset + 2, fault),
+			Error::CutShort { len } => Error::CutShort { len: len + 2 },
+			other => other,
+		});
+		plain
+	}
+
+	#[test]
+	fn agrees_with_the_plain_decoder_on_streams_of_every_shape() {
+		let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
+		let (mut good, mut bad) = (0, 0);
+		for i in 0..500 {
+			let faulty = i % 2 == 0;
+			let mut data = stream(&mut noise, faulty);
+			let len = data.len();
+			// What follows decides how near the end of the input the last symbols are.
+			data.extend((0..noise.below(20)).map(|_| 0xA5));
+			let whole = compare(&data, &mut noise, &format!("stream {i}"));
+			if whole.result.is_ok() {
+				good += 1;
+			} else {
+				bad += 1;
+				assert!(faulty, "stream {i} is good, not {:?}", whole.result);
+			}
+			// Damaged, and cut short.
+			for _ in 0..4 {
+				let (at, bit) = (noise.below(len), noise.below(8));
+				data[at] ^= 1 << bit;
+				compare(&data, &mut noise, &format!("stream {i}, bit {bit} of byte {at} flipped"));
+				data[at] ^= 1 << bit;
+				let cut = noise.below(len);
+				compare(&data[..cut], &mut noise, &format!("stream {i} cut at {cut}"));
+			}
+		}
+		assert!(good > 300 && bad > 50, "{good} good, {bad} bad");
+	}
+
+	#[test]
+	fn agrees_with_the_plain_decoder_wherever_the_input_is_cut() {
+		let mut noise = Noise(77);
+		for i in 0..40 {
+			let mut data = stream(&mut noise, i % 2 == 0);
+			data.truncate(400);
+			for cut in 0..=data.len() {
+				assert_eq!(inflated(&data[..cut], 1 << 20, usize::MAX), decode(&data[..cut], 1 << 20, usize::MAX), "stream {i} cut at {cut}");
+			}
+			let plain = decode(&data, 1 << 20, usize::MAX);
+			let good = plain.result.is_ok();
+			if good {
+				data.truncate(plain.used);
+				data.extend(checksum::adler32(&plain.output).to_be_bytes());
+			}
+			let mut expected = wrapped(plain);
+			expected.used += if good { 4 } else { 0 };
+			for cut in 0..=data.len() {
+				assert_eq!(in_two(&data, cut, 1 << 20), expected, "stream {i} in two pieces, cut at {cut}");
+			}
+		}
+	}
 }

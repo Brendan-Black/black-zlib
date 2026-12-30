@@ -258,7 +258,8 @@ fn the_maximum_holds_across_pieces() {
 	let noise = Noise(3).bytes(5_000);
 	for (data, n) in [(&zeros, 6), (&noise, 6), (&noise, 0)] {
 		let stream = zlib::compress(data, level(n));
-		for max_len in [0, 1_000, data.len() - 1] {
+		// Just past 100,000 the decompressor has let some output go, and has room left over from before.
+		for max_len in [0, 1_000, 101_000, 1_001_000, data.len() - 1].into_iter().filter(|&max_len| max_len < data.len()) {
 			let whole = zlib::decompress(&stream, max_len);
 			assert_eq!(whole, Err(Error::TooLarge { limit: max_len }));
 			for cut in [Cut::Every(1), Cut::Every(63), Cut::Every(usize::MAX)] {

@@ -168,7 +168,7 @@ impl Entry {
 		self.0 & Entry::LITERAL != 0
 	}
 
-	/// A repeat's length or distance.
+	/// A repeat's length or distance: [`value_with_extra`](Self::value_with_extra) is it.
 	#[inline(always)]
 	pub(crate) fn is_repeat(self) -> bool {
 		self.0 & Entry::REPEAT != 0
@@ -198,6 +198,12 @@ impl Entry {
 	#[inline(always)]
 	pub(crate) fn all_bits(self) -> u32 {
 		self.0 & 31
+	}
+
+	/// The value, with the extra bits that follow the code in `bits`, the input from the code on.
+	#[inline(always)]
+	pub(crate) fn value_with_extra(self, bits: u64) -> usize {
+		self.value() + ((bits & ((1 << self.all_bits()) - 1)) >> self.code_bits()) as usize
 	}
 }
 

@@ -139,7 +139,7 @@ pub(crate) const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10
 
 pub(crate) const END_OF_BLOCK: usize = 256;
 const SHORTEST_MATCH: usize = 3;
-const LONGEST_MATCH: usize = 258;
+pub(crate) const LONGEST_MATCH: usize = 258;
 pub(crate) const MAX_DISTANCE: usize = 32768;
 /// The most bytes one stored block holds: LEN is 16 bits.
 const LONGEST_STORED: usize = 0xFFFF;

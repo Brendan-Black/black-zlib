@@ -1,5 +1,6 @@
 //! Bit-level reading and writing, least significant bit of each byte first (RFC 1951 §3.1.1).
 
+use crate::output::Output;
 use crate::{Error, Result};
 
 /// Reads bits from the lowest bit of each byte up, a word at a time. `buf` holds `n` bits not
@@ -8,7 +9,7 @@ use crate::{Error, Result};
 /// The input may be one piece of a longer stream: [`resume`](Self::resume) starts with the bits
 /// the piece before left unread, and [`suspend`](Self::suspend) gives those this one leaves.
 pub(crate) struct BitReader<'a> {
-	data: &'a [u8],
+	pub(crate) data: &'a [u8],
 	/// How many bytes of the stream came before `data`, those `buf` started with included.
 	before: usize,
 	/// The next byte of `data` not yet in `buf`.
@@ -27,9 +28,9 @@ pub(crate) struct Held {
 /// A place in the input to go back to.
 #[derive(Clone, Copy)]
 pub(crate) struct Mark {
-	pos: usize,
-	buf: u64,
-	n: u32,
+	pub(crate) pos: usize,
+	pub(crate) buf: u64,
+	pub(crate) n: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -146,25 +147,23 @@ impl<'a> BitReader<'a> {
 
 	/// Append up to `len` whole bytes to `out`, fewer when the data ends first, and say how many;
 	/// the reader must be aligned.
-	pub(crate) fn take_up_to(&mut self, len: usize, out: &mut Vec<u8>) -> usize {
+	pub(crate) fn take_up_to(&mut self, len: usize, out: &mut Output) -> usize {
 		debug_assert_eq!(self.n % 8, 0);
-		let mut taken = 0;
-		while taken < len && self.n > 0 {
-			out.push(self.buf as u8);
-			self.buf >>= 8;
-			self.n -= 8;
-			taken += 1;
+		let held = ((self.n / 8) as usize).min(len);
+		out.extend(&self.buf.to_le_bytes()[..held]);
+		if held == len {
+			self.buf = self.buf.checked_shr(held as u32 * 8).unwrap_or(0);
+			self.n -= held as u32 * 8;
+			return len;
 		}
-		if taken < len {
-			// Nothing is held now, so what `buf` has seen of the bytes ahead must go too.
-			self.buf = 0;
-			let rest = &self.data[self.pos..];
-			let rest = &rest[..rest.len().min(len - taken)];
-			out.extend_from_slice(rest);
-			self.pos += rest.len();
-			taken += rest.len();
-		}
-		taken
+		// Nothing is held now, so what `buf` has seen of the bytes ahead must go too.
+		self.buf = 0;
+		self.n = 0;
+		let rest = &self.data[self.pos..];
+		let rest = &rest[..rest.len().min(len - held)];
+		out.extend(rest);
+		self.pos += rest.len();
+		held + rest.len()
 	}
 }
 
