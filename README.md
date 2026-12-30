@@ -95,10 +95,10 @@ They also run on Windows (from WSL, cross-build them with [cargo-xwin](https://g
 ## Likeness to libdeflate
 
 The decompressor's decoding tables and fast loop, new in version 0.4.0, resemble those of
-[libdeflate](https://github.com/ebiggers/libdeflate) in several details. libdeflate's source was not
-opened while they were written, but the likeness is there, and we can't say that it is chance: what is
-known of libdeflate may have come in some other way. So it is credited here. libdeflate is under the MIT
-license; this is its notice in full:
+[libdeflate](https://github.com/ebiggers/libdeflate) in several details. They were written with an AI
+model, Claude. It didn't open libdeflate's source for this, but it may know it from its training, so the
+likeness may not be chance, and libdeflate is credited here. It is under the MIT license; this is its
+notice in full:
 
 ```text
 Copyright 2016 Eric Biggers
