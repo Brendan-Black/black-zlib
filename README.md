@@ -38,27 +38,27 @@ Each level's settings were chosen by `src/benchmark.rs` (`cargo test --release -
 -- --ignored --nocapture --test-threads 1`). It compresses a fixed corpus as git's loose
 objects (source code and prose of our own and a small executable, committed under
 `bench/corpus`, and generated JSON, CSV, a PNG, zeros, random bytes and a 6 MiB log:
-113 files, 12,241,581 bytes), and compares the total size and the time to compress and
+113 files, 12,240,484 bytes), and compares the total size and the time to compress and
 write the objects with the reference git's (`core.looseCompression=N hash-object -w`, less
 the same without `-w`). For each level it takes, of the settings no bigger than the level
 below's, the smallest within 5 % of git's size (levels 1 to 3) or 3 % (4 to 9) that is
 quicker than git. The default is level 6, the knee of size against time.
 
 Measured 2026-12-13 on an AMD Ryzen 9 9900X under WSL2 (Linux 6.18), against git 2.47.3;
-each time the least of five runs:
+each time the least of five runs. The sizes are of 2026-12-30, after a few lines of the corpus changed:
 
 | Level | git bytes | our bytes | ours / git | git MB/s | our MB/s | ours / git |
 |---|---|---|---|---|---|---|
-| 0 | 12244494 | 12243674 | 1.000 | 383.4 | 1074.5 | 2.80 |
-| 1 | 4571959 | 4483621 | 0.981 | 132.8 | 144.4 | 1.09 |
-| 2 | 4429622 | 4405816 | 0.995 | 125.4 | 135.7 | 1.08 |
-| 3 | 4332163 | 4292754 | 0.991 | 104.4 | 118.8 | 1.14 |
-| 4 | 4222076 | 4259419 | 1.009 | 98.2 | 108.8 | 1.11 |
-| 5 | 4070603 | 4167690 | 1.024 | 77.9 | 88.7 | 1.14 |
-| 6 | 4031002 | 4110614 | 1.020 | 63.6 | 76.4 | 1.20 |
-| 7 | 3982849 | 4069291 | 1.022 | 52.0 | 61.0 | 1.17 |
-| 8 | 3969883 | 4038886 | 1.017 | 35.5 | 41.6 | 1.17 |
-| 9 | 3969540 | 4038886 | 1.017 | 34.4 | 41.6 | 1.21 |
+| 0 | 12244550 | 12243730 | 1.000 | 383.4 | 1074.5 | 2.80 |
+| 1 | 4571645 | 4483373 | 0.981 | 132.8 | 144.4 | 1.09 |
+| 2 | 4429365 | 4405575 | 0.995 | 125.4 | 135.7 | 1.08 |
+| 3 | 4331906 | 4292534 | 0.991 | 104.4 | 118.8 | 1.14 |
+| 4 | 4221843 | 4259163 | 1.009 | 98.2 | 108.8 | 1.11 |
+| 5 | 4070363 | 4167458 | 1.024 | 77.9 | 88.7 | 1.14 |
+| 6 | 4030767 | 4110375 | 1.020 | 63.6 | 76.4 | 1.20 |
+| 7 | 3982608 | 4069048 | 1.022 | 52.0 | 61.0 | 1.17 |
+| 8 | 3969640 | 4038647 | 1.017 | 35.5 | 41.6 | 1.17 |
+| 9 | 3969297 | 4038647 | 1.017 | 34.4 | 41.6 | 1.21 |
 
 Levels 8 and 9 have the same settings: nothing deeper stayed quicker than git at level 9.
 
